@@ -13,6 +13,8 @@ TOKEN = os.getenv("BOT_TOKEN") or os.getenv("TELEGRAM_TOKEN") or "PASTE_YOUR_TOK
 HELIUS_API_KEY = os.getenv("HELIUS_API_KEY", "").strip()
 ACTIVE_CHAT_ID = os.getenv("CHAT_ID", "").strip()
 
+RAYDIUM_CPMM = "CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C"
+RAYDIUM_CLMM = "CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK"
 RAYDIUM_V4 = "675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8"
 WSOL = "So11111111111111111111111111111111111111112"
 
@@ -30,14 +32,36 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not ACTIVE_CHAT_ID:
         ACTIVE_CHAT_ID = chat_id
 
-    status = "Raydium Scanner ON ✅" if HELIUS_API_KEY else "HELIUS_API_KEY missing ⚠️"
+    status = "Raydium CPMM + CLMM + V4 Scanner ON ✅" if HELIUS_API_KEY else "HELIUS_API_KEY missing ⚠️"
     await update.message.reply_text(
         f"Vena Sol Bot Chal Gaya! ✅\n"
         f"Status: {status}\n"
         f"Tumhara CHAT_ID: {chat_id}"
     )
 
-async def fetch_pool_info(session, signature):
+def detect_pool_type(logs):
+    stack = []
+    for line in logs:
+        s = line.strip()
+        if s.startswith("Program ") and " invoke [" in s:
+            stack.append(s.split(" ")[1])
+        elif s.startswith("Program ") and (" success" in s or " failed:" in s):
+            if stack:
+                stack.pop()
+        elif stack:
+            current = stack[-1]
+            if current == RAYDIUM_CPMM and s in (
+                "Program log: Instruction: Initialize",
+                "Program log: Instruction: InitializeWithPermission",
+            ):
+                return "Raydium CPMM"
+            elif current == RAYDIUM_CLMM and s == "Program log: Instruction: CreatePool":
+                return "Raydium CLMM"
+            elif current == RAYDIUM_V4 and "initialize2" in s:
+                return "Raydium V4"
+    return None
+
+async def fetch_pool_info(session, signature, pool_type):
     rpc_url = f"https://mainnet.helius-rpc.com/?api-key={HELIUS_API_KEY}"
     payload = {
         "jsonrpc": "2.0",
@@ -67,27 +91,40 @@ async def fetch_pool_info(session, signature):
                     instructions.extend(inner.get("instructions", []))
 
                 for ix in instructions:
-                    if ix.get("programId") == RAYDIUM_V4:
-                        accounts = ix.get("accounts", [])
-                        if len(accounts) >= 10:
-                            pool_id = accounts[4]
-                            token_a = accounts[8]
-                            token_b = accounts[9]
+                    prog_id = ix.get("programId")
+                    accounts = ix.get("accounts", [])
+                    pool_id = token_a = token_b = None
 
-                            if token_a == WSOL:
-                                token_mint = token_b
-                            elif token_b == WSOL:
-                                token_mint = token_a
-                            else:
-                                return None
+                    if prog_id == RAYDIUM_CPMM and len(accounts) >= 6:
+                        pool_id = accounts[3]
+                        token_a = accounts[4]
+                        token_b = accounts[5]
+                    elif prog_id == RAYDIUM_CLMM and len(accounts) >= 5:
+                        pool_id = accounts[2]
+                        token_a = accounts[3]
+                        token_b = accounts[4]
+                    elif prog_id == RAYDIUM_V4 and len(accounts) >= 10:
+                        pool_id = accounts[4]
+                        token_a = accounts[8]
+                        token_b = accounts[9]
+                    else:
+                        continue
 
-                            block_time = tx.get("blockTime")
-                            age_sec = (
-                                max(0, int(time.time()) - int(block_time))
-                                if block_time
-                                else 0
-                            )
-                            return token_mint, pool_id, age_sec
+                    if token_a == WSOL:
+                        token_mint = token_b
+                    elif token_b == WSOL:
+                        token_mint = token_a
+                    else:
+                        continue
+
+                    block_time = tx.get("blockTime")
+                    age_sec = (
+                        max(0, int(time.time()) - int(block_time))
+                        if block_time
+                        else 0
+                    )
+                    return token_mint, pool_id, age_sec, pool_type
+
                 return None
         except Exception as e:
             print("RPC error:", e)
@@ -95,19 +132,19 @@ async def fetch_pool_info(session, signature):
 
     return None
 
-async def handle_new_pool(application, session, signature):
+async def handle_new_pool(application, session, signature, pool_type):
     if not ACTIVE_CHAT_ID:
         return
 
-    info = await fetch_pool_info(session, signature)
+    info = await fetch_pool_info(session, signature, pool_type)
     if not info:
         return
 
-    token_mint, pool_id, age_sec = info
+    token_mint, pool_id, age_sec, p_type = info
     photon_url = f"https://photon-sol.tinyastro.io/en/lp/{pool_id}"
 
     msg = (
-        "<b>Naya Raydium Coin Detect Hua!</b>\n\n"
+        f"<b>Naya {p_type} Coin Detect Hua!</b>\n\n"
         f"<b>Token Address:</b>\n<code>{token_mint}</code>\n\n"
         f"<b>Pair Age:</b> {age_sec} seconds\n"
         f"<b>Photon:</b> <a href=\"{photon_url}\">Photon pe Dekho</a>"
@@ -124,19 +161,15 @@ async def handle_new_pool(application, session, signature):
 
 async def listen_raydium(application):
     if not HELIUS_API_KEY:
-        print("HELIUS_API_KEY set nahi hai. Render Environment me add karo.")
+        print("HELIUS_API_KEY set nahi hai.")
         return
 
     ws_url = f"wss://mainnet.helius-rpc.com/?api-key={HELIUS_API_KEY}"
-    subscribe_msg = {
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "logsSubscribe",
-        "params": [
-            {"mentions": [RAYDIUM_V4]},
-            {"commitment": "confirmed"},
-        ],
-    }
+    programs = [
+        (1, RAYDIUM_CPMM),
+        (2, RAYDIUM_CLMM),
+        (3, RAYDIUM_V4),
+    ]
 
     async with aiohttp.ClientSession() as session:
         while True:
@@ -144,8 +177,18 @@ async def listen_raydium(application):
                 async with websockets.connect(
                     ws_url, ping_interval=20, ping_timeout=20
                 ) as ws:
-                    await ws.send(json.dumps(subscribe_msg))
-                    print("Raydium WebSocket connected.")
+                    for sub_id, prog in programs:
+                        sub_msg = {
+                            "jsonrpc": "2.0",
+                            "id": sub_id,
+                            "method": "logsSubscribe",
+                            "params": [
+                                {"mentions": [prog]},
+                                {"commitment": "confirmed"},
+                            ],
+                        }
+                        await ws.send(json.dumps(sub_msg))
+                    print("Raydium CPMM + CLMM + V4 WebSocket connected.")
 
                     async for raw_msg in ws:
                         data = json.loads(raw_msg)
@@ -158,14 +201,15 @@ async def listen_raydium(application):
                             continue
 
                         logs = value.get("logs", [])
-                        if any("initialize2" in line for line in logs):
+                        pool_type = detect_pool_type(logs)
+                        if pool_type:
                             sig = value.get("signature")
                             if sig and sig not in seen_signatures:
                                 seen_signatures.add(sig)
                                 if len(seen_signatures) > 500:
                                     seen_signatures.clear()
                                 asyncio.create_task(
-                                    handle_new_pool(application, session, sig)
+                                    handle_new_pool(application, session, sig, pool_type)
                                 )
             except Exception as e:
                 print("WebSocket disconnected, reconnecting in 5s:", e)
