@@ -36,10 +36,16 @@ WSOL = "So11111111111111111111111111111111111111112"
 SPL_TOKEN_PROGRAM = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
 TOKEN_2022_PROGRAM = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"
 
-ALERT_TIMEOUT_SEC = 120
+MIN_LIQ_SOL = 0.1
+MAX_LIQ_SOL = 8.0
+TRADE_SOL = 0.0025
+MAX_ACTIVE_TRADES = 4
+RECLAIM_EVERY_N_TRADES = 4
+TP_PCT = 100.0
+SL_PCT = -97.0
+
 SLIPPAGE_BPS = 1500
 PRIORITY_FEE_LAMPORTS = 50000
-MIN_TRADE_SOL = 0.005
 
 WALLET_KEYPAIR = None
 if WALLET_PRIVATE_KEY:
@@ -50,18 +56,20 @@ if WALLET_PRIVATE_KEY:
 
 seen_signatures = set()
 background_tasks = set()
-pending_alerts = {}
 active_trades = {}
+buying_in_progress = 0
+completed_trades_since_reclaim = 0
+trade_slot_lock = asyncio.Lock()
 
 scanner_stats = {
     "ws_status": "Starting...",
     "messages_received": 0,
     "pools_detected": 0,
+    "skipped_liq": 0,
     "skipped_unsafe": 0,
-    "alerts_sent": 0,
-    "confirmed_buys": 0,
-    "rejected": 0,
-    "expired": 0,
+    "skipped_max_trades": 0,
+    "auto_buys": 0,
+    "completed_trades": 0,
     "last_error": "None",
 }
 
@@ -270,6 +278,50 @@ async def reclaim_empty_accounts(session):
     return closed_count, round(total_lamports / 1e9, 5), tx_sigs, None
 
 
+async def on_trade_completed(application, chat_id):
+    global completed_trades_since_reclaim
+    scanner_stats["completed_trades"] += 1
+    completed_trades_since_reclaim += 1
+
+    if completed_trades_since_reclaim < RECLAIM_EVERY_N_TRADES:
+        return
+
+    completed_trades_since_reclaim = 0
+    await asyncio.sleep(3)
+
+    async with aiohttp.ClientSession() as session:
+        count, sol_amt, sigs, err = await reclaim_empty_accounts(session)
+
+    if err and count == 0:
+        await application.bot.send_message(
+            chat_id=chat_id,
+            text=f"⚠️ <b>Auto-Reclaim (4 Trades Complete) Failed:</b> {err}",
+            parse_mode="HTML",
+        )
+    elif count == 0:
+        await application.bot.send_message(
+            chat_id=chat_id,
+            text="🔄 <b>4 Trades Complete!</b> Locker check kiya — koi khaali locker nahi hai ✅",
+            parse_mode="HTML",
+        )
+    else:
+        tx_links = "\n".join(
+            f"• <a href=\"https://solscan.io/tx/{s}\">Solscan Tx {idx + 1}</a>"
+            for idx, s in enumerate(sigs)
+        )
+        await application.bot.send_message(
+            chat_id=chat_id,
+            text=(
+                f"🔄 <b>4 Trades Complete — Auto-Reclaim Done! ✅</b>\n\n"
+                f"<b>Lockers Closed:</b> {count}\n"
+                f"<b>Reclaimed SOL:</b> ~{sol_amt} SOL\n\n"
+                f"{tx_links}"
+            ),
+            parse_mode="HTML",
+            disable_web_page_preview=True,
+        )
+
+
 async def delete_recent_messages(bot, chat_id, from_message_id, count=60):
     start_id = max(1, from_message_id - count + 1)
     msg_ids = list(range(start_id, from_message_id + 1))
@@ -386,56 +438,22 @@ async def monitor_trade(application, trade_id):
                     continue
 
                 out_sol = int(quote["outAmount"]) / 1e9
-                cost_basis = (
-                    trade["entry_sol"] / 2.0
-                    if trade["tp1_hit"]
-                    else trade["entry_sol"]
-                )
+                cost_basis = trade["entry_sol"]
                 pnl_pct = ((out_sol - cost_basis) / cost_basis) * 100.0
                 trade["last_pnl"] = round(pnl_pct, 2)
                 trade["last_val_sol"] = round(out_sol, 5)
 
-                if not trade["tp1_hit"] and pnl_pct >= 30.0:
-                    sell_amt = raw_bal // 2
-                    sig, err = await execute_jupiter_swap(
-                        session, trade["token_mint"], WSOL, sell_amt
-                    )
-                    if sig:
-                        trade["tp1_hit"] = True
-                        await asyncio.sleep(4)
-                        new_bal = await get_token_raw_balance(
-                            session, trade["token_mint"]
-                        )
-                        trade["raw_tokens"] = new_bal if new_bal > 0 else (raw_bal - sell_amt)
-                        await application.bot.send_message(
-                            chat_id=trade["chat_id"],
-                            text=(
-                                f"<b>🎯 TP1 HIT (+{pnl_pct:.1f}%) — 50% SOLD!</b>\n\n"
-                                f"<b>Token:</b> <code>{trade['token_mint']}</code>\n"
-                                f"<b>Tx:</b> <a href=\"https://solscan.io/tx/{sig}\">Solscan</a>\n"
-                                f"<b>Next Targets:</b> +100% (Full Exit) ya 0% (Breakeven SL)"
-                            ),
-                            parse_mode="HTML",
-                            disable_web_page_preview=True,
-                        )
-                    else:
-                        print("TP1 sell failed:", err, flush=True)
-
-                elif trade["tp1_hit"] and (pnl_pct >= 100.0 or pnl_pct <= 0.0):
-                    reason = (
-                        f"🚀 TP2 HIT (+{pnl_pct:.1f}%) — FULL EXIT!"
-                        if pnl_pct >= 100.0
-                        else f"🛡️ BREAKEVEN HIT ({pnl_pct:.1f}%) — BAAKI 50% SOLD!"
-                    )
+                if pnl_pct >= TP_PCT:
                     sig, err = await execute_jupiter_swap(
                         session, trade["token_mint"], WSOL, raw_bal
                     )
                     if sig:
+                        chat_id = trade["chat_id"]
                         active_trades.pop(trade_id, None)
                         await application.bot.send_message(
-                            chat_id=trade["chat_id"],
+                            chat_id=chat_id,
                             text=(
-                                f"<b>{reason}</b>\n\n"
+                                f"<b>🚀 TP HIT (+{pnl_pct:.1f}%) — 100% SOLD!</b>\n\n"
                                 f"<b>Token:</b> <code>{trade['token_mint']}</code>\n"
                                 f"<b>Est. Return:</b> {out_sol:.5f} SOL\n"
                                 f"<b>Tx:</b> <a href=\"https://solscan.io/tx/{sig}\">Solscan</a>"
@@ -443,18 +461,20 @@ async def monitor_trade(application, trade_id):
                             parse_mode="HTML",
                             disable_web_page_preview=True,
                         )
+                        await on_trade_completed(application, chat_id)
                         break
                     else:
-                        print("TP2/BE sell failed:", err, flush=True)
+                        print("TP sell failed:", err, flush=True)
 
-                elif not trade["tp1_hit"] and pnl_pct <= -97.0:
+                elif pnl_pct <= SL_PCT:
                     sig, err = await execute_jupiter_swap(
                         session, trade["token_mint"], WSOL, raw_bal
                     )
                     if sig:
+                        chat_id = trade["chat_id"]
                         active_trades.pop(trade_id, None)
                         await application.bot.send_message(
-                            chat_id=trade["chat_id"],
+                            chat_id=chat_id,
                             text=(
                                 f"<b>🛑 STOP LOSS HIT ({pnl_pct:.1f}%) — 100% SOLD!</b>\n\n"
                                 f"<b>Token:</b> <code>{trade['token_mint']}</code>\n"
@@ -464,6 +484,7 @@ async def monitor_trade(application, trade_id):
                             parse_mode="HTML",
                             disable_web_page_preview=True,
                         )
+                        await on_trade_completed(application, chat_id)
                         break
                     else:
                         print("SL sell failed:", err, flush=True)
@@ -472,6 +493,100 @@ async def monitor_trade(application, trade_id):
                 print("Monitor error:", e, flush=True)
 
             await asyncio.sleep(3)
+
+
+async def auto_buy_pool(
+    application, token_mint, pool_id, age_sec, p_type, initial_sol, lp_locked
+):
+    global buying_in_progress
+    if not ACTIVE_CHAT_ID or not WALLET_KEYPAIR:
+        return
+
+    async with trade_slot_lock:
+        if len(active_trades) + buying_in_progress >= MAX_ACTIVE_TRADES:
+            scanner_stats["skipped_max_trades"] += 1
+            return
+        buying_in_progress += 1
+
+    photon_url = f"https://photon-sol.tinyastro.io/en/lp/{pool_id}"
+    lock_text = "Locked ✅" if lp_locked else "Unlocked ⚠️"
+
+    try:
+        status_msg = await application.bot.send_message(
+            chat_id=ACTIVE_CHAT_ID,
+            text=(
+                f"⏳ <b>Auto-Buying {TRADE_SOL} SOL ({p_type})...</b>\n\n"
+                f"<b>Token:</b>\n<code>{token_mint}</code>\n"
+                f"<b>Liquidity:</b> {initial_sol} SOL | <b>Age:</b> {age_sec}s | <b>LP:</b> {lock_text}"
+            ),
+            parse_mode="HTML",
+            disable_web_page_preview=True,
+        )
+
+        lamports = int(TRADE_SOL * 1e9)
+        async with aiohttp.ClientSession() as session:
+            sig, err = await execute_jupiter_swap(session, WSOL, token_mint, lamports)
+            if not sig:
+                await status_msg.edit_text(
+                    f"❌ <b>Auto-Buy Failed!</b>\nReason: {err}\n\n"
+                    f"<b>Token:</b> <code>{token_mint}</code>",
+                    parse_mode="HTML",
+                )
+                return
+
+            raw_tokens = 0
+            for _ in range(6):
+                await asyncio.sleep(2.5)
+                raw_tokens = await get_token_raw_balance(session, token_mint)
+                if raw_tokens > 0:
+                    break
+
+        if raw_tokens <= 0:
+            await status_msg.edit_text(
+                f"⚠️ <b>Tx bhej di gayi lekin token balance abhi 0 hai</b>\n"
+                f"Tx: <a href=\"https://solscan.io/tx/{sig}\">Solscan pe check karo</a>",
+                parse_mode="HTML",
+                disable_web_page_preview=True,
+            )
+            return
+
+        trade_id = str(int(time.time() * 1000))
+        active_trades[trade_id] = {
+            "chat_id": ACTIVE_CHAT_ID,
+            "token_mint": token_mint,
+            "pool_id": pool_id,
+            "entry_sol": TRADE_SOL,
+            "raw_tokens": raw_tokens,
+            "closing": False,
+            "last_pnl": 0.0,
+        }
+        scanner_stats["auto_buys"] += 1
+
+        mon_task = asyncio.create_task(monitor_trade(application, trade_id))
+        background_tasks.add(mon_task)
+        mon_task.add_done_callback(background_tasks.discard)
+
+        sell_kb = InlineKeyboardMarkup(
+            [[InlineKeyboardButton("🔴 Manual Sell 100%", callback_data=f"sell:{trade_id}")]]
+        )
+
+        await status_msg.edit_text(
+            f"<b>✅ AUTO-BUY SUCCESSFUL! ({len(active_trades)}/{MAX_ACTIVE_TRADES})</b>\n\n"
+            f"<b>DEX:</b> {p_type}\n"
+            f"<b>Token:</b>\n<code>{token_mint}</code>\n\n"
+            f"<b>Spent:</b> {TRADE_SOL} SOL | <b>Liq:</b> {initial_sol} SOL\n"
+            f"<b>Targets:</b> +100% (100% TP) | -97% (100% SL)\n\n"
+            f"<b>Tx:</b> <a href=\"https://solscan.io/tx/{sig}\">Solscan</a> | "
+            f"<a href=\"{photon_url}\">Photon</a>",
+            parse_mode="HTML",
+            disable_web_page_preview=True,
+            reply_markup=sell_kb,
+        )
+    except Exception as e:
+        scanner_stats["last_error"] = f"Auto-buy exc: {e}"
+    finally:
+        async with trade_slot_lock:
+            buying_in_progress = max(0, buying_in_progress - 1)
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -484,6 +599,11 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         f"Vena Sol Bot Chal Gaya! ✅\n"
         f"Scanner: Raydium (CPMM / CLMM / V4) ON ✅\n"
+        f"Mode: AUTO-BUY ON ({TRADE_SOL} SOL)\n"
+        f"Liquidity Filter: {MIN_LIQ_SOL} - {MAX_LIQ_SOL} SOL\n"
+        f"Targets: TP +{int(TP_PCT)}% (100% Sell) | SL {int(SL_PCT)}%\n"
+        f"Max Active Trades: {MAX_ACTIVE_TRADES}\n"
+        f"Auto-Reclaim: Har {RECLAIM_EVERY_N_TRADES} completed trades par\n"
         f"Wallet: {wallet_status}\n"
         f"Tumhara CHAT_ID: {chat_id}\n\n"
         f"Commands:\n"
@@ -491,8 +611,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"/trades - Active trades aur live PnL\n"
         f"/reclaim - Khaali lockers close karke SOL wapas lo\n"
         f"/del - Pichli chats delete karo\n"
-        f"/status - Live scanner stats\n"
-        f"/test - Dummy alert test",
+        f"/status - Live scanner stats",
         reply_markup=quick_menu_keyboard(),
     )
 
@@ -570,15 +689,16 @@ async def del_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def trades_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not active_trades:
-        await update.message.reply_text("Abhi koi active trade nahi chal rahi.")
+        await update.message.reply_text(
+            f"Abhi koi active trade nahi chal rahi. (Next auto-reclaim: {completed_trades_since_reclaim}/{RECLAIM_EVERY_N_TRADES})"
+        )
         return
 
-    lines = ["<b>Active Trades</b>\n"]
+    lines = [f"<b>Active Trades ({len(active_trades)}/{MAX_ACTIVE_TRADES})</b>\n"]
     for tid, t in active_trades.items():
-        stage = "TP1 Done (50% left)" if t["tp1_hit"] else "100% Holding"
         lines.append(
             f"• <code>{t['token_mint']}</code>\n"
-            f"  Entry: {t['entry_sol']} SOL | PnL: <b>{t.get('last_pnl', 0)}%</b> | {stage}"
+            f"  Entry: {t['entry_sol']} SOL | PnL: <b>{t.get('last_pnl', 0)}%</b>"
         )
     await update.message.reply_text("\n".join(lines), parse_mode="HTML")
 
@@ -588,119 +708,20 @@ async def status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"<b>Vena Scanner Status</b>\n\n"
         f"<b>WebSocket:</b> {scanner_stats['ws_status']}\n"
         f"<b>DEXs:</b> Raydium (CPMM, CLMM, V4)\n"
+        f"<b>Liquidity Filter:</b> {MIN_LIQ_SOL} - {MAX_LIQ_SOL} SOL\n"
+        f"<b>Auto-Buy Size:</b> {TRADE_SOL} SOL\n"
+        f"<b>Targets:</b> TP +{int(TP_PCT)}% | SL {int(SL_PCT)}%\n"
         f"<b>Wallet:</b> {'Connected ✅' if WALLET_KEYPAIR else 'Not Set ⚠️'}\n"
         f"<b>Live Logs Received:</b> {scanner_stats['messages_received']}\n"
         f"<b>New Pools Detected:</b> {scanner_stats['pools_detected']}\n"
-        f"<b>Unsafe Skipped (Mint/Freeze ON):</b> {scanner_stats['skipped_unsafe']}\n"
-        f"<b>Safe Alerts Sent:</b> {scanner_stats['alerts_sent']}\n"
-        f"<b>Active Trades:</b> {len(active_trades)}\n"
+        f"<b>Skipped (Liquidity Out of Range):</b> {scanner_stats['skipped_liq']}\n"
+        f"<b>Skipped (Mint/Freeze ON):</b> {scanner_stats['skipped_unsafe']}\n"
+        f"<b>Skipped (Max 4 Active):</b> {scanner_stats['skipped_max_trades']}\n"
+        f"<b>Active Trades:</b> {len(active_trades)}/{MAX_ACTIVE_TRADES}\n"
+        f"<b>Completed (Reclaim Counter):</b> {completed_trades_since_reclaim}/{RECLAIM_EVERY_N_TRADES}\n"
         f"<b>Last Error:</b> {scanner_stats['last_error']}",
         parse_mode="HTML",
     )
-
-
-async def test_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    global ACTIVE_CHAT_ID
-    if not ACTIVE_CHAT_ID:
-        ACTIVE_CHAT_ID = str(update.effective_chat.id)
-
-    await send_trade_alert(
-        context.application,
-        token_mint="TEST111111111111111111111111111111111111111",
-        pool_id="TESTPOOL11111111111111111111111111111111111",
-        age_sec=2,
-        p_type="Raydium CPMM (TEST)",
-        initial_sol=0.85,
-        lp_locked=True,
-        is_test=True,
-    )
-
-
-async def expire_alert(application, alert_id):
-    try:
-        await asyncio.sleep(ALERT_TIMEOUT_SEC)
-        alert = pending_alerts.pop(alert_id, None)
-        if not alert:
-            return
-        try:
-            await application.bot.delete_message(
-                chat_id=alert["chat_id"],
-                message_id=alert["message_id"],
-            )
-        except Exception:
-            pass
-        scanner_stats["expired"] += 1
-    except asyncio.CancelledError:
-        pass
-
-
-async def send_trade_alert(
-    application, token_mint, pool_id, age_sec, p_type, initial_sol, lp_locked, is_test=False
-):
-    if not ACTIVE_CHAT_ID:
-        return
-
-    trade_size = max(MIN_TRADE_SOL, 0.005 if initial_sol < 0.5 else 0.01)
-    lock_text = "Locked ✅" if lp_locked else "Unlocked ⚠️ (Chalega)"
-    photon_url = f"https://photon-sol.tinyastro.io/en/lp/{pool_id}"
-    alert_id = str(int(time.time() * 1000))
-
-    msg = (
-        f"<b>Naya Safe {p_type} Coin!</b>\n\n"
-        f"<b>Token Address:</b>\n<code>{token_mint}</code>\n\n"
-        f"<b>Pair Age:</b> {age_sec} seconds\n"
-        f"<b>Initial Liquidity:</b> {initial_sol} SOL\n"
-        f"<b>Mint:</b> BAND ✅\n"
-        f"<b>Freeze:</b> BAND ✅\n"
-        f"<b>LP Lock:</b> {lock_text}\n"
-        f"<b>Trade Size:</b> {trade_size} SOL\n\n"
-        f"<b>Photon:</b> <a href=\"{photon_url}\">Photon pe Dekho</a>\n\n"
-        f"⏳ <i>2 minute me jawab do, warna message delete aur coin EXPIRED ho jayega.</i>"
-    )
-
-    keyboard = InlineKeyboardMarkup(
-        [
-            [
-                InlineKeyboardButton(
-                    f"✅ YES - Buy ({trade_size} SOL)",
-                    callback_data=f"buy:{alert_id}",
-                ),
-                InlineKeyboardButton(
-                    "❌ NO - Skip",
-                    callback_data=f"no:{alert_id}",
-                ),
-            ]
-        ]
-    )
-
-    try:
-        sent_msg = await application.bot.send_message(
-            chat_id=ACTIVE_CHAT_ID,
-            text=msg,
-            parse_mode="HTML",
-            disable_web_page_preview=True,
-            reply_markup=keyboard,
-        )
-        expire_task = asyncio.create_task(expire_alert(application, alert_id))
-        background_tasks.add(expire_task)
-        expire_task.add_done_callback(background_tasks.discard)
-
-        pending_alerts[alert_id] = {
-            "chat_id": ACTIVE_CHAT_ID,
-            "message_id": sent_msg.message_id,
-            "token_mint": token_mint,
-            "pool_id": pool_id,
-            "p_type": p_type,
-            "initial_sol": initial_sol,
-            "trade_size": trade_size,
-            "is_test": is_test,
-            "task": expire_task,
-        }
-
-        if not is_test:
-            scanner_stats["alerts_sent"] += 1
-    except Exception as e:
-        scanner_stats["last_error"] = f"TG send: {e}"
 
 
 async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -755,6 +776,7 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
 
         if sig:
+            chat_id = trade["chat_id"]
             active_trades.pop(target_id, None)
             await query.edit_message_text(
                 f"<b>✅ MANUAL SELL DONE!</b>\n\n"
@@ -763,119 +785,11 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 parse_mode="HTML",
                 disable_web_page_preview=True,
             )
+            await on_trade_completed(context.application, chat_id)
         else:
             trade["closing"] = False
             await query.edit_message_text(f"❌ Manual Sell failed: {err}")
         return
-
-    alert = pending_alerts.pop(target_id, None)
-    if not alert:
-        try:
-            await query.message.delete()
-        except Exception:
-            pass
-        return
-
-    task = alert.get("task")
-    if task and not task.done():
-        task.cancel()
-
-    if action == "no":
-        scanner_stats["rejected"] += 1
-        try:
-            await query.message.delete()
-        except Exception:
-            pass
-        return
-
-    if action == "buy":
-        scanner_stats["confirmed_buys"] += 1
-        photon_url = f"https://photon-sol.tinyastro.io/en/lp/{alert['pool_id']}"
-
-        if alert["is_test"]:
-            await query.edit_message_text(
-                f"<b>✅ TEST BUY CONFIRMED!</b>\n"
-                f"Trade Size: {alert['trade_size']} SOL\n"
-                f"<i>(Test mode — real SOL kharch nahi hui)</i>",
-                parse_mode="HTML",
-            )
-            return
-
-        if not WALLET_KEYPAIR:
-            await query.edit_message_text(
-                "❌ Wallet connected nahi hai. Render Environment me WALLET_PRIVATE_KEY add karo."
-            )
-            return
-
-        await query.edit_message_text(
-            f"⏳ <b>Buying {alert['trade_size']} SOL...</b>\n<code>{alert['token_mint']}</code>",
-            parse_mode="HTML",
-        )
-
-        lamports = int(alert["trade_size"] * 1e9)
-        async with aiohttp.ClientSession() as session:
-            sig, err = await execute_jupiter_swap(
-                session, WSOL, alert["token_mint"], lamports
-            )
-            if not sig:
-                await query.edit_message_text(
-                    f"❌ <b>Buy Failed!</b>\nReason: {err}\n\n"
-                    f"<b>Token:</b> <code>{alert['token_mint']}</code>",
-                    parse_mode="HTML",
-                )
-                return
-
-            raw_tokens = 0
-            for _ in range(6):
-                await asyncio.sleep(2.5)
-                raw_tokens = await get_token_raw_balance(session, alert["token_mint"])
-                if raw_tokens > 0:
-                    break
-
-        if raw_tokens <= 0:
-            await query.edit_message_text(
-                f"⚠️ <b>Tx bhej di gayi lekin token balance abhi 0 hai</b>\n"
-                f"Tx: <a href=\"https://solscan.io/tx/{sig}\">Solscan pe check karo</a>",
-                parse_mode="HTML",
-                disable_web_page_preview=True,
-            )
-            return
-
-        trade_id = str(int(time.time() * 1000))
-        active_trades[trade_id] = {
-            "chat_id": alert["chat_id"],
-            "token_mint": alert["token_mint"],
-            "pool_id": alert["pool_id"],
-            "entry_sol": alert["trade_size"],
-            "raw_tokens": raw_tokens,
-            "tp1_hit": False,
-            "closing": False,
-            "last_pnl": 0.0,
-        }
-
-        mon_task = asyncio.create_task(monitor_trade(context.application, trade_id))
-        background_tasks.add(mon_task)
-        mon_task.add_done_callback(background_tasks.discard)
-
-        sell_kb = InlineKeyboardMarkup(
-            [[InlineKeyboardButton("🔴 Manual Sell 100%", callback_data=f"sell:{trade_id}")]]
-        )
-
-        await query.edit_message_text(
-            f"<b>✅ BUY SUCCESSFUL! Auto-Sell ON</b>\n\n"
-            f"<b>Token:</b>\n<code>{alert['token_mint']}</code>\n\n"
-            f"<b>Spent:</b> {alert['trade_size']} SOL\n"
-            f"<b>Targets:</b>\n"
-            f"• +30% -> 50% Sell\n"
-            f"• Breakeven (0%) -> Baaki 50% Sell\n"
-            f"• +100% -> Full Exit\n"
-            f"• -97% -> 100% Stop Loss\n\n"
-            f"<b>Tx:</b> <a href=\"https://solscan.io/tx/{sig}\">Solscan</a> | "
-            f"<a href=\"{photon_url}\">Photon</a>",
-            parse_mode="HTML",
-            disable_web_page_preview=True,
-            reply_markup=sell_kb,
-        )
 
 
 def detect_pool_type(logs):
@@ -1030,11 +944,20 @@ async def handle_new_pool(application, session, signature, pool_type):
     if not ACTIVE_CHAT_ID:
         return
 
+    if len(active_trades) + buying_in_progress >= MAX_ACTIVE_TRADES:
+        scanner_stats["skipped_max_trades"] += 1
+        return
+
     info = await fetch_pool_info(session, signature, pool_type)
     if not info:
         return
 
     token_mint, pool_id, age_sec, p_type, initial_sol, lp_locked = info
+
+    if not (MIN_LIQ_SOL <= initial_sol <= MAX_LIQ_SOL):
+        scanner_stats["skipped_liq"] += 1
+        return
+
     safety = await check_mint_freeze(session, token_mint)
     if not safety:
         return
@@ -1044,7 +967,7 @@ async def handle_new_pool(application, session, signature, pool_type):
         scanner_stats["skipped_unsafe"] += 1
         return
 
-    await send_trade_alert(
+    await auto_buy_pool(
         application, token_mint, pool_id, age_sec, p_type, initial_sol, lp_locked
     )
 
@@ -1140,7 +1063,6 @@ def run_bot():
     application.add_handler(CommandHandler("del", del_cmd))
     application.add_handler(CommandHandler("trades", trades_cmd))
     application.add_handler(CommandHandler("status", status_cmd))
-    application.add_handler(CommandHandler("test", test_cmd))
     application.add_handler(CallbackQueryHandler(handle_button))
     application.run_polling(stop_signals=None)
 
