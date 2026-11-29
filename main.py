@@ -19,6 +19,15 @@ RAYDIUM_V4 = "675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8"
 WSOL = "So11111111111111111111111111111111111111112"
 
 seen_signatures = set()
+background_tasks = set()
+
+scanner_stats = {
+    "ws_status": "Starting...",
+    "messages_received": 0,
+    "pools_detected": 0,
+    "alerts_sent": 0,
+    "last_error": "None",
+}
 
 app = Flask(__name__)
 
@@ -36,7 +45,20 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         f"Vena Sol Bot Chal Gaya! ✅\n"
         f"Status: {status}\n"
-        f"Tumhara CHAT_ID: {chat_id}"
+        f"Tumhara CHAT_ID: {chat_id}\n\n"
+        f"Live scanner check karne ke liye /status bhejo."
+    )
+
+async def status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(
+        f"<b>Vena Scanner Status</b>\n\n"
+        f"<b>WebSocket:</b> {scanner_stats['ws_status']}\n"
+        f"<b>Live Logs Received:</b> {scanner_stats['messages_received']}\n"
+        f"<b>New Pools Detected:</b> {scanner_stats['pools_detected']}\n"
+        f"<b>Alerts Sent:</b> {scanner_stats['alerts_sent']}\n"
+        f"<b>Active Chat ID:</b> {ACTIVE_CHAT_ID or 'Not Set'}\n"
+        f"<b>Last Error:</b> {scanner_stats['last_error']}",
+        parse_mode="HTML",
     )
 
 def detect_pool_type(logs):
@@ -50,14 +72,15 @@ def detect_pool_type(logs):
                 stack.pop()
         elif stack:
             current = stack[-1]
-            if current == RAYDIUM_CPMM and s in (
-                "Program log: Instruction: Initialize",
-                "Program log: Instruction: InitializeWithPermission",
+            low = s.lower()
+            if current == RAYDIUM_CPMM and low in (
+                "program log: instruction: initialize",
+                "program log: instruction: initializewithpermission",
             ):
                 return "Raydium CPMM"
-            elif current == RAYDIUM_CLMM and s == "Program log: Instruction: CreatePool":
+            elif current == RAYDIUM_CLMM and low == "program log: instruction: createpool":
                 return "Raydium CLMM"
-            elif current == RAYDIUM_V4 and "initialize2" in s:
+            elif current == RAYDIUM_V4 and "initialize2" in low:
                 return "Raydium V4"
     return None
 
@@ -77,6 +100,12 @@ async def fetch_pool_info(session, signature, pool_type):
         try:
             async with session.post(rpc_url, json=payload, timeout=15) as resp:
                 data = await resp.json()
+                if "error" in data:
+                    scanner_stats["last_error"] = f"RPC: {data['error']}"
+                    print("RPC error response:", data["error"], flush=True)
+                    await asyncio.sleep(2)
+                    continue
+
                 tx = data.get("result")
                 if not tx:
                     await asyncio.sleep(2)
@@ -127,13 +156,15 @@ async def fetch_pool_info(session, signature, pool_type):
 
                 return None
         except Exception as e:
-            print("RPC error:", e)
+            scanner_stats["last_error"] = f"RPC exc: {e}"
+            print("RPC error:", e, flush=True)
             await asyncio.sleep(2)
 
     return None
 
 async def handle_new_pool(application, session, signature, pool_type):
     if not ACTIVE_CHAT_ID:
+        scanner_stats["last_error"] = "CHAT_ID not set"
         return
 
     info = await fetch_pool_info(session, signature, pool_type)
@@ -156,12 +187,16 @@ async def handle_new_pool(application, session, signature, pool_type):
             parse_mode="HTML",
             disable_web_page_preview=True,
         )
+        scanner_stats["alerts_sent"] += 1
+        print(f"Alert sent for {token_mint} ({p_type})", flush=True)
     except Exception as e:
-        print("Telegram send error:", e)
+        scanner_stats["last_error"] = f"TG send: {e}"
+        print("Telegram send error:", e, flush=True)
 
 async def listen_raydium(application):
     if not HELIUS_API_KEY:
-        print("HELIUS_API_KEY set nahi hai.")
+        scanner_stats["ws_status"] = "Stopped (No HELIUS_API_KEY)"
+        print("HELIUS_API_KEY set nahi hai.", flush=True)
         return
 
     ws_url = f"wss://mainnet.helius-rpc.com/?api-key={HELIUS_API_KEY}"
@@ -174,6 +209,7 @@ async def listen_raydium(application):
     async with aiohttp.ClientSession() as session:
         while True:
             try:
+                scanner_stats["ws_status"] = "Connecting..."
                 async with websockets.connect(
                     ws_url, ping_interval=20, ping_timeout=20
                 ) as ws:
@@ -188,16 +224,27 @@ async def listen_raydium(application):
                             ],
                         }
                         await ws.send(json.dumps(sub_msg))
-                    print("Raydium CPMM + CLMM + V4 WebSocket connected.")
+
+                    scanner_stats["ws_status"] = "Connected ✅"
+                    print("Raydium CPMM + CLMM + V4 WebSocket connected.", flush=True)
 
                     async for raw_msg in ws:
                         data = json.loads(raw_msg)
+                        if "error" in data:
+                            scanner_stats["last_error"] = f"WS error: {data['error']}"
+                            print("WS error payload:", data["error"], flush=True)
+                            continue
+
                         value = (
                             data.get("params", {})
                             .get("result", {})
                             .get("value", {})
                         )
-                        if not value or value.get("err") is not None:
+                        if not value:
+                            continue
+
+                        scanner_stats["messages_received"] += 1
+                        if value.get("err") is not None:
                             continue
 
                         logs = value.get("logs", [])
@@ -208,15 +255,23 @@ async def listen_raydium(application):
                                 seen_signatures.add(sig)
                                 if len(seen_signatures) > 500:
                                     seen_signatures.clear()
-                                asyncio.create_task(
+                                scanner_stats["pools_detected"] += 1
+                                print(f"Detected {pool_type}: {sig}", flush=True)
+                                task = asyncio.create_task(
                                     handle_new_pool(application, session, sig, pool_type)
                                 )
+                                background_tasks.add(task)
+                                task.add_done_callback(background_tasks.discard)
             except Exception as e:
-                print("WebSocket disconnected, reconnecting in 5s:", e)
+                scanner_stats["ws_status"] = "Disconnected (Reconnecting...)"
+                scanner_stats["last_error"] = str(e)
+                print("WebSocket disconnected, reconnecting in 5s:", e, flush=True)
                 await asyncio.sleep(5)
 
 async def post_init(application):
-    asyncio.create_task(listen_raydium(application))
+    task = asyncio.create_task(listen_raydium(application))
+    background_tasks.add(task)
+    task.add_done_callback(background_tasks.discard)
 
 def run_bot():
     loop = asyncio.new_event_loop()
@@ -228,7 +283,8 @@ def run_bot():
         .build()
     )
     application.add_handler(CommandHandler("start", start))
-    loop.run_until_complete(application.run_polling(stop_signals=None))
+    application.add_handler(CommandHandler("status", status_cmd))
+    application.run_polling(stop_signals=None)
 
 if __name__ == "__main__":
     threading.Thread(target=run_bot, daemon=True).start()
