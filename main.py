@@ -30,6 +30,7 @@ JUPITER_API_BASE = os.getenv("JUPITER_API_BASE", "https://lite-api.jup.ag/swap/v
 RAYDIUM_CPMM = "CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C"
 RAYDIUM_CLMM = "CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK"
 RAYDIUM_V4 = "675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8"
+PUMPSWAP_AMM = "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA"
 RAYDIUM_LOCKER = "LockrWmn6K5twhz3y9w1dQERbmgSaRkfnTeTKbpofwE"
 WSOL = "So11111111111111111111111111111111111111112"
 
@@ -483,7 +484,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     wallet_status = "Connected ✅" if WALLET_KEYPAIR else "Not Connected ⚠️"
     await update.message.reply_text(
         f"Vena Sol Bot Chal Gaya! ✅\n"
-        f"Scanner: ON ✅\n"
+        f"Scanner: Raydium + PumpSwap ON ✅\n"
         f"Wallet: {wallet_status}\n"
         f"Tumhara CHAT_ID: {chat_id}\n\n"
         f"Commands:\n"
@@ -587,6 +588,7 @@ async def status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         f"<b>Vena Scanner Status</b>\n\n"
         f"<b>WebSocket:</b> {scanner_stats['ws_status']}\n"
+        f"<b>DEXs:</b> Raydium + PumpSwap\n"
         f"<b>Wallet:</b> {'Connected ✅' if WALLET_KEYPAIR else 'Not Set ⚠️'}\n"
         f"<b>Live Logs Received:</b> {scanner_stats['messages_received']}\n"
         f"<b>New Pools Detected:</b> {scanner_stats['pools_detected']}\n"
@@ -608,8 +610,8 @@ async def test_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         token_mint="TEST111111111111111111111111111111111111111",
         pool_id="TESTPOOL11111111111111111111111111111111111",
         age_sec=2,
-        p_type="Raydium CPMM (TEST)",
-        initial_sol=0.85,
+        p_type="PumpSwap (TEST)",
+        initial_sol=85.0,
         lp_locked=True,
         is_test=True,
     )
@@ -639,7 +641,11 @@ async def send_trade_alert(
     if not ACTIVE_CHAT_ID:
         return
 
-    trade_size = max(MIN_TRADE_SOL, 0.005 if initial_sol < 0.5 else 0.01)
+    if "PumpSwap" in p_type:
+        trade_size = 0.005
+    else:
+        trade_size = max(MIN_TRADE_SOL, 0.005 if initial_sol < 0.5 else 0.01)
+
     lock_text = "Locked ✅" if lp_locked else "Unlocked ⚠️ (Chalega)"
     photon_url = f"https://photon-sol.tinyastro.io/en/lp/{pool_id}"
     alert_id = str(int(time.time() * 1000))
@@ -898,6 +904,8 @@ def detect_pool_type(logs):
                 return "Raydium CLMM"
             elif current == RAYDIUM_V4 and "initialize2" in low:
                 return "Raydium V4"
+            elif current == PUMPSWAP_AMM and low == "program log: instruction: createpool":
+                return "PumpSwap"
     return None
 
 
@@ -997,6 +1005,8 @@ async def fetch_pool_info(session, signature, pool_type):
                         pool_id, token_a, token_b = accounts[2], accounts[3], accounts[4]
                     elif prog_id == RAYDIUM_V4 and len(accounts) >= 10:
                         pool_id, token_a, token_b = accounts[4], accounts[8], accounts[9]
+                    elif prog_id == PUMPSWAP_AMM and len(accounts) >= 5:
+                        pool_id, token_a, token_b = accounts[0], accounts[3], accounts[4]
                     else:
                         continue
 
@@ -1054,7 +1064,12 @@ async def listen_raydium(application):
         return
 
     ws_url = f"wss://mainnet.helius-rpc.com/?api-key={HELIUS_API_KEY}"
-    programs = [(1, RAYDIUM_CPMM), (2, RAYDIUM_CLMM), (3, RAYDIUM_V4)]
+    programs = [
+        (1, RAYDIUM_CPMM),
+        (2, RAYDIUM_CLMM),
+        (3, RAYDIUM_V4),
+        (4, PUMPSWAP_AMM),
+    ]
 
     async with aiohttp.ClientSession() as session:
         while True:
