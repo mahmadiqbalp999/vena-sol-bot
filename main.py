@@ -347,7 +347,7 @@ async def auto_delete_temp_msg(bot, chat_id, message_id, delay=3):
         pass
 
 
-async def get_jupiter_quote(session, input_mint, output_mint, raw_amount):
+async def get_jupiter_quote(session, input_mint, output_mint, raw_amount, retries=1, delay=2.5):
     url = (
         f"{JUPITER_API_BASE}/quote"
         f"?inputMint={input_mint}"
@@ -355,25 +355,31 @@ async def get_jupiter_quote(session, input_mint, output_mint, raw_amount):
         f"&amount={int(raw_amount)}"
         f"&slippageBps={SLIPPAGE_BPS}"
     )
-    try:
-        async with session.get(url, timeout=12) as resp:
-            if resp.status != 200:
-                return None
-            data = await resp.json()
-            if "outAmount" not in data:
-                return None
-            return data
-    except Exception:
-        return None
+    for attempt in range(retries):
+        try:
+            async with session.get(url, timeout=12) as resp:
+                if resp.status == 200:
+                    data = await resp.json()
+                    if "outAmount" in data:
+                        return data
+        except Exception:
+            pass
+
+        if attempt < retries - 1:
+            await asyncio.sleep(delay)
+
+    return None
 
 
 async def execute_jupiter_swap(session, input_mint, output_mint, raw_amount):
     if not WALLET_KEYPAIR:
         return None, "WALLET_PRIVATE_KEY set nahi hai"
 
-    quote = await get_jupiter_quote(session, input_mint, output_mint, raw_amount)
+    quote = await get_jupiter_quote(
+        session, input_mint, output_mint, raw_amount, retries=6, delay=2.5
+    )
     if not quote:
-        return None, "Jupiter quote nahi mila (low liquidity ya pool ready nahi)"
+        return None, "Jupiter quote nahi mila (pool index delay ya low liquidity)"
 
     swap_payload = {
         "quoteResponse": quote,
@@ -431,7 +437,7 @@ async def monitor_trade(application, trade_id):
                     break
 
                 quote = await get_jupiter_quote(
-                    session, trade["token_mint"], WSOL, raw_bal
+                    session, trade["token_mint"], WSOL, raw_bal, retries=1
                 )
                 if not quote:
                     await asyncio.sleep(4)
@@ -575,7 +581,7 @@ async def auto_buy_pool(
             f"<b>DEX:</b> {p_type}\n"
             f"<b>Token:</b>\n<code>{token_mint}</code>\n\n"
             f"<b>Spent:</b> {TRADE_SOL} SOL | <b>Liq:</b> {initial_sol} SOL\n"
-            f"<b>Targets:</b> +100% (100% TP) | -97% (100% SL)\n\n"
+            f"<b>Targets:</b> +{int(TP_PCT)}% (100% TP) | {int(SL_PCT)}% (100% SL)\n\n"
             f"<b>Tx:</b> <a href=\"https://solscan.io/tx/{sig}\">Solscan</a> | "
             f"<a href=\"{photon_url}\">Photon</a>",
             parse_mode="HTML",
@@ -793,26 +799,24 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 def detect_pool_type(logs):
-    stack = []
-    for line in logs:
-        s = line.strip()
-        if s.startswith("Program ") and " invoke [" in s:
-            stack.append(s.split(" ")[1])
-        elif s.startswith("Program ") and (" success" in s or " failed:" in s):
-            if stack:
-                stack.pop()
-        elif stack:
-            current = stack[-1]
-            low = s.lower()
-            if current == RAYDIUM_CPMM and low in (
-                "program log: instruction: initialize",
-                "program log: instruction: initializewithpermission",
-            ):
-                return "Raydium CPMM"
-            elif current == RAYDIUM_CLMM and low == "program log: instruction: createpool":
-                return "Raydium CLMM"
-            elif current == RAYDIUM_V4 and "initialize2" in low:
-                return "Raydium V4"
+    joined = " ".join(line.lower() for line in logs)
+    if RAYDIUM_CPMM.lower() in joined and (
+        "instruction: initialize" in joined
+        or "instruction: initializewithpermission" in joined
+    ):
+        return "Raydium CPMM"
+    if RAYDIUM_CLMM.lower() in joined and "instruction: createpool" in joined:
+        return "Raydium CLMM"
+    if RAYDIUM_V4.lower() in joined and "initialize2" in joined:
+        return "Raydium V4"
+
+    if "instruction: initialize" in joined and "cpmm" in joined:
+        return "Raydium CPMM"
+    if "instruction: createpool" in joined and "clmm" in joined:
+        return "Raydium CLMM"
+    if "initialize2" in joined:
+        return "Raydium V4"
+
     return None
 
 
