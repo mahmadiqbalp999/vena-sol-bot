@@ -25,7 +25,9 @@ TOKEN = os.getenv("BOT_TOKEN") or os.getenv("TELEGRAM_TOKEN") or ""
 HELIUS_API_KEY = os.getenv("HELIUS_API_KEY", "").strip()
 ACTIVE_CHAT_ID = os.getenv("CHAT_ID", "").strip()
 WALLET_PRIVATE_KEY = os.getenv("WALLET_PRIVATE_KEY", "").strip()
-JUPITER_API_BASE = os.getenv("JUPITER_API_BASE", "https://lite-api.jup.ag/swap/v1").strip()
+JUPITER_API_BASE = os.getenv("JUPITER_API_BASE", "https://api.jup.ag/swap/v1").strip()
+JUPITER_API_KEY = os.getenv("JUPITER_API_KEY", "").strip()
+RAYDIUM_SWAP_API = "https://transaction-v1.raydium.io"
 
 RAYDIUM_CPMM = "CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C"
 RAYDIUM_CLMM = "CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK"
@@ -83,6 +85,10 @@ def home():
 
 def rpc_url():
     return f"https://mainnet.helius-rpc.com/?api-key={HELIUS_API_KEY}"
+
+
+def jup_headers():
+    return {"x-api-key": JUPITER_API_KEY} if JUPITER_API_KEY else {}
 
 
 def quick_menu_keyboard():
@@ -144,6 +150,40 @@ async def get_token_raw_balance(session, token_mint):
             return total
     except Exception:
         return 0
+
+
+async def get_token_account_pubkey(session, token_mint):
+    if not WALLET_KEYPAIR:
+        return None
+    payload = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "getTokenAccountsByOwner",
+        "params": [
+            str(WALLET_KEYPAIR.pubkey()),
+            {"mint": token_mint},
+            {"encoding": "jsonParsed"},
+        ],
+    }
+    try:
+        async with session.post(rpc_url(), json=payload, timeout=12) as resp:
+            data = await resp.json()
+            accounts = (data.get("result") or {}).get("value") or []
+            for acc in accounts:
+                info = (
+                    (acc.get("account") or {})
+                    .get("data", {})
+                    .get("parsed", {})
+                    .get("info", {})
+                )
+                amt = int((info.get("tokenAmount") or {}).get("amount", "0"))
+                if amt > 0:
+                    return acc.get("pubkey")
+            if accounts:
+                return accounts[0].get("pubkey")
+    except Exception:
+        pass
+    return None
 
 
 async def find_empty_token_accounts(session):
@@ -347,7 +387,107 @@ async def auto_delete_temp_msg(bot, chat_id, message_id, delay=3):
         pass
 
 
-async def get_jupiter_quote(session, input_mint, output_mint, raw_amount, retries=1, delay=2.5):
+async def sign_and_send_b64_tx(session, tx_b64):
+    raw_tx = VersionedTransaction.from_bytes(base64.b64decode(tx_b64))
+    signed_tx = VersionedTransaction(raw_tx.message, [WALLET_KEYPAIR])
+    signed_b64 = base64.b64encode(bytes(signed_tx)).decode("utf-8")
+
+    rpc_payload = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "sendTransaction",
+        "params": [
+            signed_b64,
+            {"encoding": "base64", "skipPreflight": True, "maxRetries": 3},
+        ],
+    }
+    async with session.post(rpc_url(), json=rpc_payload, timeout=15) as resp:
+        res = await resp.json()
+        if "error" in res:
+            return None, f"RPC send error: {res['error']}"
+        return res.get("result"), None
+
+
+async def get_raydium_quote(session, input_mint, output_mint, raw_amount):
+    url = (
+        f"{RAYDIUM_SWAP_API}/compute/swap-base-in"
+        f"?inputMint={input_mint}"
+        f"&outputMint={output_mint}"
+        f"&amount={int(raw_amount)}"
+        f"&slippageBps={SLIPPAGE_BPS}"
+        f"&txVersion=V0"
+    )
+    try:
+        async with session.get(url, timeout=12) as resp:
+            if resp.status != 200:
+                return None, f"Ray HTTP {resp.status}"
+            data = await resp.json()
+            if data.get("success") and (data.get("data") or {}).get("outputAmount"):
+                return data, None
+            return None, f"Ray: {data.get('msg', 'no route')}"
+    except Exception as e:
+        return None, f"Ray exc: {e}"
+
+
+async def execute_raydium_swap(session, input_mint, output_mint, raw_amount):
+    quote, q_err = await get_raydium_quote(session, input_mint, output_mint, raw_amount)
+    if not quote:
+        return None, q_err
+
+    is_buy = input_mint == WSOL
+    is_sell = output_mint == WSOL
+    payload = {
+        "computeUnitPriceMicroLamports": str(PRIORITY_FEE_LAMPORTS),
+        "swapResponse": quote,
+        "txVersion": "V0",
+        "wallet": str(WALLET_KEYPAIR.pubkey()),
+        "wrapSol": is_buy,
+        "unwrapSol": is_sell,
+    }
+    if not is_buy:
+        in_acc = await get_token_account_pubkey(session, input_mint)
+        if not in_acc:
+            return None, "Ray: token account nahi mila"
+        payload["inputAccount"] = in_acc
+
+    try:
+        async with session.post(
+            f"{RAYDIUM_SWAP_API}/transaction/swap-base-in",
+            json=payload,
+            timeout=15,
+        ) as resp:
+            if resp.status != 200:
+                return None, f"Ray tx HTTP {resp.status}"
+            res = await resp.json()
+            if not res.get("success"):
+                return None, f"Ray tx: {res.get('msg', 'failed')}"
+
+            tx_data = res.get("data")
+            tx_items = (
+                tx_data
+                if isinstance(tx_data, list)
+                else ([tx_data] if isinstance(tx_data, dict) else [])
+            )
+            if not tx_items:
+                return None, "Ray tx blank"
+
+            last_sig = None
+            for item in tx_items:
+                tx_b64 = item.get("transaction") if isinstance(item, dict) else None
+                if not tx_b64:
+                    continue
+                sig, err = await sign_and_send_b64_tx(session, tx_b64)
+                if err:
+                    return None, err
+                last_sig = sig
+            if last_sig:
+                return last_sig, None
+            return None, "Ray tx missing signature"
+    except Exception as e:
+        return None, f"Ray swap exc: {e}"
+
+
+async def get_jupiter_quote(session, input_mint, output_mint, raw_amount):
     url = (
         f"{JUPITER_API_BASE}/quote"
         f"?inputMint={input_mint}"
@@ -355,31 +495,22 @@ async def get_jupiter_quote(session, input_mint, output_mint, raw_amount, retrie
         f"&amount={int(raw_amount)}"
         f"&slippageBps={SLIPPAGE_BPS}"
     )
-    for attempt in range(retries):
-        try:
-            async with session.get(url, timeout=12) as resp:
-                if resp.status == 200:
-                    data = await resp.json()
-                    if "outAmount" in data:
-                        return data
-        except Exception:
-            pass
-
-        if attempt < retries - 1:
-            await asyncio.sleep(delay)
-
-    return None
+    try:
+        async with session.get(url, headers=jup_headers(), timeout=12) as resp:
+            if resp.status != 200:
+                return None, f"Jup HTTP {resp.status}"
+            data = await resp.json()
+            if "outAmount" in data:
+                return data, None
+            return None, f"Jup: {data.get('error', 'no route')}"
+    except Exception as e:
+        return None, f"Jup exc: {e}"
 
 
 async def execute_jupiter_swap(session, input_mint, output_mint, raw_amount):
-    if not WALLET_KEYPAIR:
-        return None, "WALLET_PRIVATE_KEY set nahi hai"
-
-    quote = await get_jupiter_quote(
-        session, input_mint, output_mint, raw_amount, retries=6, delay=2.5
-    )
+    quote, q_err = await get_jupiter_quote(session, input_mint, output_mint, raw_amount)
     if not quote:
-        return None, "Jupiter quote nahi mila (pool index delay ya low liquidity)"
+        return None, q_err
 
     swap_payload = {
         "quoteResponse": quote,
@@ -388,39 +519,59 @@ async def execute_jupiter_swap(session, input_mint, output_mint, raw_amount):
         "dynamicComputeUnitLimit": True,
         "prioritizationFeeLamports": PRIORITY_FEE_LAMPORTS,
     }
-
     try:
         async with session.post(
-            f"{JUPITER_API_BASE}/swap", json=swap_payload, timeout=15
+            f"{JUPITER_API_BASE}/swap",
+            json=swap_payload,
+            headers=jup_headers(),
+            timeout=15,
         ) as resp:
             if resp.status != 200:
-                return None, f"Swap API error: {await resp.text()}"
+                return None, f"Jup swap HTTP {resp.status}"
             swap_data = await resp.json()
             swap_tx_b64 = swap_data.get("swapTransaction")
             if not swap_tx_b64:
-                return None, "Swap transaction blank aayi"
+                return None, "Jup tx blank"
 
-        raw_tx = VersionedTransaction.from_bytes(base64.b64decode(swap_tx_b64))
-        signed_tx = VersionedTransaction(raw_tx.message, [WALLET_KEYPAIR])
-        signed_b64 = base64.b64encode(bytes(signed_tx)).decode("utf-8")
-
-        rpc_payload = {
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "sendTransaction",
-            "params": [
-                signed_b64,
-                {"encoding": "base64", "skipPreflight": True, "maxRetries": 3},
-            ],
-        }
-        async with session.post(rpc_url(), json=rpc_payload, timeout=15) as resp:
-            res = await resp.json()
-            if "error" in res:
-                return None, f"RPC send error: {res['error']}"
-            sig = res.get("result")
-            return sig, None
+        return await sign_and_send_b64_tx(session, swap_tx_b64)
     except Exception as e:
-        return None, str(e)
+        return None, f"Jup swap exc: {e}"
+
+
+async def get_best_out_sol(session, token_mint, raw_bal):
+    r_quote, _ = await get_raydium_quote(session, token_mint, WSOL, raw_bal)
+    if r_quote:
+        return int(r_quote["data"]["outputAmount"]) / 1e9
+
+    j_quote, _ = await get_jupiter_quote(session, token_mint, WSOL, raw_bal)
+    if j_quote:
+        return int(j_quote["outAmount"]) / 1e9
+
+    return None
+
+
+async def execute_swap(session, input_mint, output_mint, raw_amount, retries=6, delay=2.5):
+    if not WALLET_KEYPAIR:
+        return None, "WALLET_PRIVATE_KEY set nahi hai"
+
+    last_ray_err = ""
+    last_jup_err = ""
+
+    for attempt in range(retries):
+        sig, r_err = await execute_raydium_swap(session, input_mint, output_mint, raw_amount)
+        if sig:
+            return sig, None
+        last_ray_err = r_err or "failed"
+
+        sig, j_err = await execute_jupiter_swap(session, input_mint, output_mint, raw_amount)
+        if sig:
+            return sig, None
+        last_jup_err = j_err or "failed"
+
+        if attempt < retries - 1:
+            await asyncio.sleep(delay)
+
+    return None, f"{last_ray_err} | {last_jup_err}"
 
 
 async def monitor_trade(application, trade_id):
@@ -436,22 +587,19 @@ async def monitor_trade(application, trade_id):
                     active_trades.pop(trade_id, None)
                     break
 
-                quote = await get_jupiter_quote(
-                    session, trade["token_mint"], WSOL, raw_bal, retries=1
-                )
-                if not quote:
+                out_sol = await get_best_out_sol(session, trade["token_mint"], raw_bal)
+                if out_sol is None:
                     await asyncio.sleep(4)
                     continue
 
-                out_sol = int(quote["outAmount"]) / 1e9
                 cost_basis = trade["entry_sol"]
                 pnl_pct = ((out_sol - cost_basis) / cost_basis) * 100.0
                 trade["last_pnl"] = round(pnl_pct, 2)
                 trade["last_val_sol"] = round(out_sol, 5)
 
                 if pnl_pct >= TP_PCT:
-                    sig, err = await execute_jupiter_swap(
-                        session, trade["token_mint"], WSOL, raw_bal
+                    sig, err = await execute_swap(
+                        session, trade["token_mint"], WSOL, raw_bal, retries=4, delay=2.0
                     )
                     if sig:
                         chat_id = trade["chat_id"]
@@ -473,8 +621,8 @@ async def monitor_trade(application, trade_id):
                         print("TP sell failed:", err, flush=True)
 
                 elif pnl_pct <= SL_PCT:
-                    sig, err = await execute_jupiter_swap(
-                        session, trade["token_mint"], WSOL, raw_bal
+                    sig, err = await execute_swap(
+                        session, trade["token_mint"], WSOL, raw_bal, retries=4, delay=2.0
                     )
                     if sig:
                         chat_id = trade["chat_id"]
@@ -531,7 +679,9 @@ async def auto_buy_pool(
 
         lamports = int(TRADE_SOL * 1e9)
         async with aiohttp.ClientSession() as session:
-            sig, err = await execute_jupiter_swap(session, WSOL, token_mint, lamports)
+            sig, err = await execute_swap(
+                session, WSOL, token_mint, lamports, retries=6, delay=2.5
+            )
             if not sig:
                 await status_msg.edit_text(
                     f"❌ <b>Auto-Buy Failed!</b>\nReason: {err}\n\n"
@@ -605,6 +755,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         f"Vena Sol Bot Chal Gaya! ✅\n"
         f"Scanner: Raydium (CPMM / CLMM / V4) ON ✅\n"
+        f"Swap Engine: Raydium Direct + Jupiter v2\n"
         f"Mode: AUTO-BUY ON ({TRADE_SOL} SOL)\n"
         f"Liquidity Filter: {MIN_LIQ_SOL} - {MAX_LIQ_SOL} SOL\n"
         f"Targets: TP +{int(TP_PCT)}% (100% Sell) | SL {int(SL_PCT)}%\n"
@@ -714,6 +865,7 @@ async def status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"<b>Vena Scanner Status</b>\n\n"
         f"<b>WebSocket:</b> {scanner_stats['ws_status']}\n"
         f"<b>DEXs:</b> Raydium (CPMM, CLMM, V4)\n"
+        f"<b>Swap Engine:</b> Raydium Direct + Jupiter v2\n"
         f"<b>Liquidity Filter:</b> {MIN_LIQ_SOL} - {MAX_LIQ_SOL} SOL\n"
         f"<b>Auto-Buy Size:</b> {TRADE_SOL} SOL\n"
         f"<b>Targets:</b> TP +{int(TP_PCT)}% | SL {int(SL_PCT)}%\n"
@@ -777,8 +929,8 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         async with aiohttp.ClientSession() as session:
             bal = await get_token_raw_balance(session, trade["token_mint"])
             sell_amt = bal if bal > 0 else trade["raw_tokens"]
-            sig, err = await execute_jupiter_swap(
-                session, trade["token_mint"], WSOL, sell_amt
+            sig, err = await execute_swap(
+                session, trade["token_mint"], WSOL, sell_amt, retries=4, delay=2.0
             )
 
         if sig:
