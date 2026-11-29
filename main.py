@@ -16,6 +16,7 @@ ACTIVE_CHAT_ID = os.getenv("CHAT_ID", "").strip()
 RAYDIUM_CPMM = "CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C"
 RAYDIUM_CLMM = "CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK"
 RAYDIUM_V4 = "675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8"
+RAYDIUM_LOCKER = "LockrWmn6K5twhz3y9w1dQERbmgSaRkfnTeTKbpofwE"
 WSOL = "So11111111111111111111111111111111111111112"
 
 seen_signatures = set()
@@ -25,6 +26,7 @@ scanner_stats = {
     "ws_status": "Starting...",
     "messages_received": 0,
     "pools_detected": 0,
+    "skipped_unsafe": 0,
     "alerts_sent": 0,
     "last_error": "None",
 }
@@ -41,7 +43,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not ACTIVE_CHAT_ID:
         ACTIVE_CHAT_ID = chat_id
 
-    status = "Raydium CPMM + CLMM + V4 Scanner ON ✅" if HELIUS_API_KEY else "HELIUS_API_KEY missing ⚠️"
+    status = "Raydium Scanner + Safety Filter ON ✅" if HELIUS_API_KEY else "HELIUS_API_KEY missing ⚠️"
     await update.message.reply_text(
         f"Vena Sol Bot Chal Gaya! ✅\n"
         f"Status: {status}\n"
@@ -55,7 +57,8 @@ async def status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"<b>WebSocket:</b> {scanner_stats['ws_status']}\n"
         f"<b>Live Logs Received:</b> {scanner_stats['messages_received']}\n"
         f"<b>New Pools Detected:</b> {scanner_stats['pools_detected']}\n"
-        f"<b>Alerts Sent:</b> {scanner_stats['alerts_sent']}\n"
+        f"<b>Unsafe Skipped (Mint/Freeze ON):</b> {scanner_stats['skipped_unsafe']}\n"
+        f"<b>Safe Alerts Sent:</b> {scanner_stats['alerts_sent']}\n"
         f"<b>Active Chat ID:</b> {ACTIVE_CHAT_ID or 'Not Set'}\n"
         f"<b>Last Error:</b> {scanner_stats['last_error']}",
         parse_mode="HTML",
@@ -84,6 +87,59 @@ def detect_pool_type(logs):
                 return "Raydium V4"
     return None
 
+def extract_initial_sol(tx):
+    meta = tx.get("meta") or {}
+    pre_map = {}
+    for b in meta.get("preTokenBalances") or []:
+        if b.get("mint") == WSOL:
+            amt = (b.get("uiTokenAmount") or {}).get("uiAmount")
+            pre_map[b.get("accountIndex")] = float(amt) if amt is not None else 0.0
+
+    max_sol_added = 0.0
+    for b in meta.get("postTokenBalances") or []:
+        if b.get("mint") == WSOL:
+            idx = b.get("accountIndex")
+            amt = (b.get("uiTokenAmount") or {}).get("uiAmount")
+            post_amt = float(amt) if amt is not None else 0.0
+            diff = post_amt - pre_map.get(idx, 0.0)
+            if diff > max_sol_added:
+                max_sol_added = diff
+
+    return round(max_sol_added, 4)
+
+async def check_mint_freeze(session, token_mint):
+    rpc_url = f"https://mainnet.helius-rpc.com/?api-key={HELIUS_API_KEY}"
+    payload = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "getAccountInfo",
+        "params": [token_mint, {"encoding": "jsonParsed"}],
+    }
+
+    for _ in range(3):
+        try:
+            async with session.post(rpc_url, json=payload, timeout=12) as resp:
+                data = await resp.json()
+                value = (data.get("result") or {}).get("value")
+                if not value:
+                    await asyncio.sleep(1)
+                    continue
+                info = (
+                    (value.get("data") or {})
+                    .get("parsed", {})
+                    .get("info", {})
+                )
+                if not info:
+                    return None
+                mint_disabled = info.get("mintAuthority") is None
+                freeze_disabled = info.get("freezeAuthority") is None
+                return mint_disabled, freeze_disabled
+        except Exception as e:
+            scanner_stats["last_error"] = f"Mint check: {e}"
+            await asyncio.sleep(1)
+
+    return None
+
 async def fetch_pool_info(session, signature, pool_type):
     rpc_url = f"https://mainnet.helius-rpc.com/?api-key={HELIUS_API_KEY}"
     payload = {
@@ -102,7 +158,6 @@ async def fetch_pool_info(session, signature, pool_type):
                 data = await resp.json()
                 if "error" in data:
                     scanner_stats["last_error"] = f"RPC: {data['error']}"
-                    print("RPC error response:", data["error"], flush=True)
                     await asyncio.sleep(2)
                     continue
 
@@ -152,12 +207,15 @@ async def fetch_pool_info(session, signature, pool_type):
                         if block_time
                         else 0
                     )
-                    return token_mint, pool_id, age_sec, pool_type
+                    initial_sol = extract_initial_sol(tx)
+                    logs = (tx.get("meta") or {}).get("logMessages") or []
+                    lp_locked = any(RAYDIUM_LOCKER in line for line in logs)
+
+                    return token_mint, pool_id, age_sec, pool_type, initial_sol, lp_locked
 
                 return None
         except Exception as e:
             scanner_stats["last_error"] = f"RPC exc: {e}"
-            print("RPC error:", e, flush=True)
             await asyncio.sleep(2)
 
     return None
@@ -171,13 +229,34 @@ async def handle_new_pool(application, session, signature, pool_type):
     if not info:
         return
 
-    token_mint, pool_id, age_sec, p_type = info
+    token_mint, pool_id, age_sec, p_type, initial_sol, lp_locked = info
+
+    safety = await check_mint_freeze(session, token_mint)
+    if not safety:
+        return
+
+    mint_disabled, freeze_disabled = safety
+    if not mint_disabled or not freeze_disabled:
+        scanner_stats["skipped_unsafe"] += 1
+        print(
+            f"Skipped unsafe {token_mint} | MintOff={mint_disabled} FreezeOff={freeze_disabled}",
+            flush=True,
+        )
+        return
+
+    trade_size = "0.005 SOL" if initial_sol < 0.5 else "0.01 SOL"
+    lock_text = "Locked ✅" if lp_locked else "Unlocked ⚠️ (Chalega)"
     photon_url = f"https://photon-sol.tinyastro.io/en/lp/{pool_id}"
 
     msg = (
-        f"<b>Naya {p_type} Coin Detect Hua!</b>\n\n"
+        f"<b>Naya Safe {p_type} Coin!</b>\n\n"
         f"<b>Token Address:</b>\n<code>{token_mint}</code>\n\n"
         f"<b>Pair Age:</b> {age_sec} seconds\n"
+        f"<b>Initial Liquidity:</b> {initial_sol} SOL\n"
+        f"<b>Mint:</b> BAND ✅\n"
+        f"<b>Freeze:</b> BAND ✅\n"
+        f"<b>LP Lock:</b> {lock_text}\n"
+        f"<b>Trade Size:</b> {trade_size}\n\n"
         f"<b>Photon:</b> <a href=\"{photon_url}\">Photon pe Dekho</a>"
     )
     try:
@@ -188,7 +267,7 @@ async def handle_new_pool(application, session, signature, pool_type):
             disable_web_page_preview=True,
         )
         scanner_stats["alerts_sent"] += 1
-        print(f"Alert sent for {token_mint} ({p_type})", flush=True)
+        print(f"Safe alert sent for {token_mint} ({initial_sol} SOL)", flush=True)
     except Exception as e:
         scanner_stats["last_error"] = f"TG send: {e}"
         print("Telegram send error:", e, flush=True)
@@ -196,7 +275,6 @@ async def handle_new_pool(application, session, signature, pool_type):
 async def listen_raydium(application):
     if not HELIUS_API_KEY:
         scanner_stats["ws_status"] = "Stopped (No HELIUS_API_KEY)"
-        print("HELIUS_API_KEY set nahi hai.", flush=True)
         return
 
     ws_url = f"wss://mainnet.helius-rpc.com/?api-key={HELIUS_API_KEY}"
@@ -232,7 +310,6 @@ async def listen_raydium(application):
                         data = json.loads(raw_msg)
                         if "error" in data:
                             scanner_stats["last_error"] = f"WS error: {data['error']}"
-                            print("WS error payload:", data["error"], flush=True)
                             continue
 
                         value = (
@@ -256,7 +333,6 @@ async def listen_raydium(application):
                                 if len(seen_signatures) > 500:
                                     seen_signatures.clear()
                                 scanner_stats["pools_detected"] += 1
-                                print(f"Detected {pool_type}: {sig}", flush=True)
                                 task = asyncio.create_task(
                                     handle_new_pool(application, session, sig, pool_type)
                                 )
@@ -265,7 +341,6 @@ async def listen_raydium(application):
             except Exception as e:
                 scanner_stats["ws_status"] = "Disconnected (Reconnecting...)"
                 scanner_stats["last_error"] = str(e)
-                print("WebSocket disconnected, reconnecting in 5s:", e, flush=True)
                 await asyncio.sleep(5)
 
 async def post_init(application):
