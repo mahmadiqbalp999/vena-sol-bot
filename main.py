@@ -25,12 +25,14 @@ TOKEN = os.getenv("BOT_TOKEN") or os.getenv("TELEGRAM_TOKEN") or ""
 HELIUS_API_KEY = os.getenv("HELIUS_API_KEY", "").strip()
 ACTIVE_CHAT_ID = os.getenv("CHAT_ID", "").strip()
 WALLET_PRIVATE_KEY = os.getenv("WALLET_PRIVATE_KEY", "").strip()
-JUPITER_API_BASE = os.getenv("JUPITER_API_BASE", "https://api.jup.ag/swap/v1").strip()
 JUPITER_API_KEY = os.getenv("JUPITER_API_KEY", "").strip()
+JUPITER_API_BASE = os.getenv(
+    "JUPITER_API_BASE",
+    "https://api.jup.ag/swap/v1" if JUPITER_API_KEY else "https://lite-api.jup.ag/swap/v1",
+).strip()
 RAYDIUM_SWAP_API = "https://transaction-v1.raydium.io"
 
 RAYDIUM_CPMM = "CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C"
-RAYDIUM_CLMM = "CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK"
 RAYDIUM_V4 = "675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8"
 RAYDIUM_LOCKER = "LockrWmn6K5twhz3y9w1dQERbmgSaRkfnTeTKbpofwE"
 WSOL = "So11111111111111111111111111111111111111112"
@@ -498,7 +500,12 @@ async def get_jupiter_quote(session, input_mint, output_mint, raw_amount):
     try:
         async with session.get(url, headers=jup_headers(), timeout=12) as resp:
             if resp.status != 200:
-                return None, f"Jup HTTP {resp.status}"
+                try:
+                    err_json = await resp.json()
+                    msg = err_json.get("errorCode") or err_json.get("error") or str(resp.status)
+                except Exception:
+                    msg = str(resp.status)
+                return None, f"Jup: {msg}"
             data = await resp.json()
             if "outAmount" in data:
                 return data, None
@@ -550,7 +557,7 @@ async def get_best_out_sol(session, token_mint, raw_bal):
     return None
 
 
-async def execute_swap(session, input_mint, output_mint, raw_amount, retries=6, delay=2.5):
+async def execute_swap(session, input_mint, output_mint, raw_amount, retries=8, delay=4.5):
     if not WALLET_KEYPAIR:
         return None, "WALLET_PRIVATE_KEY set nahi hai"
 
@@ -646,7 +653,7 @@ async def monitor_trade(application, trade_id):
             except Exception as e:
                 print("Monitor error:", e, flush=True)
 
-            await asyncio.sleep(3)
+            await asyncio.sleep(4)
 
 
 async def auto_buy_pool(
@@ -680,7 +687,7 @@ async def auto_buy_pool(
         lamports = int(TRADE_SOL * 1e9)
         async with aiohttp.ClientSession() as session:
             sig, err = await execute_swap(
-                session, WSOL, token_mint, lamports, retries=6, delay=2.5
+                session, WSOL, token_mint, lamports, retries=8, delay=4.5
             )
             if not sig:
                 await status_msg.edit_text(
@@ -691,7 +698,7 @@ async def auto_buy_pool(
                 return
 
             raw_tokens = 0
-            for _ in range(6):
+            for _ in range(5):
                 await asyncio.sleep(2.5)
                 raw_tokens = await get_token_raw_balance(session, token_mint)
                 if raw_tokens > 0:
@@ -754,8 +761,8 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     wallet_status = "Connected ✅" if WALLET_KEYPAIR else "Not Connected ⚠️"
     await update.message.reply_text(
         f"Vena Sol Bot Chal Gaya! ✅\n"
-        f"Scanner: Raydium (CPMM / CLMM / V4) ON ✅\n"
-        f"Swap Engine: Raydium Direct + Jupiter v2\n"
+        f"Scanner: Raydium (CPMM + V4) [Credit-Saver] ✅\n"
+        f"Swap Engine: Raydium Direct + Jupiter Lite\n"
         f"Mode: AUTO-BUY ON ({TRADE_SOL} SOL)\n"
         f"Liquidity Filter: {MIN_LIQ_SOL} - {MAX_LIQ_SOL} SOL\n"
         f"Targets: TP +{int(TP_PCT)}% (100% Sell) | SL {int(SL_PCT)}%\n"
@@ -864,8 +871,8 @@ async def status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         f"<b>Vena Scanner Status</b>\n\n"
         f"<b>WebSocket:</b> {scanner_stats['ws_status']}\n"
-        f"<b>DEXs:</b> Raydium (CPMM, CLMM, V4)\n"
-        f"<b>Swap Engine:</b> Raydium Direct + Jupiter v2\n"
+        f"<b>DEXs:</b> Raydium (CPMM + V4) [Credit-Saver]\n"
+        f"<b>Swap Engine:</b> Raydium Direct + Jupiter Lite\n"
         f"<b>Liquidity Filter:</b> {MIN_LIQ_SOL} - {MAX_LIQ_SOL} SOL\n"
         f"<b>Auto-Buy Size:</b> {TRADE_SOL} SOL\n"
         f"<b>Targets:</b> TP +{int(TP_PCT)}% | SL {int(SL_PCT)}%\n"
@@ -951,24 +958,24 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 def detect_pool_type(logs):
-    joined = " ".join(line.lower() for line in logs)
-    if RAYDIUM_CPMM.lower() in joined and (
-        "instruction: initialize" in joined
-        or "instruction: initializewithpermission" in joined
-    ):
-        return "Raydium CPMM"
-    if RAYDIUM_CLMM.lower() in joined and "instruction: createpool" in joined:
-        return "Raydium CLMM"
-    if RAYDIUM_V4.lower() in joined and "initialize2" in joined:
-        return "Raydium V4"
-
-    if "instruction: initialize" in joined and "cpmm" in joined:
-        return "Raydium CPMM"
-    if "instruction: createpool" in joined and "clmm" in joined:
-        return "Raydium CLMM"
-    if "initialize2" in joined:
-        return "Raydium V4"
-
+    stack = []
+    for line in logs:
+        s = line.strip()
+        if s.startswith("Program ") and " invoke [" in s:
+            stack.append(s.split(" ")[1])
+        elif s.startswith("Program ") and (" success" in s or " failed:" in s):
+            if stack:
+                stack.pop()
+        elif stack:
+            current = stack[-1]
+            low = s.lower()
+            if current == RAYDIUM_CPMM and low in (
+                "program log: instruction: initialize",
+                "program log: instruction: initializewithpermission",
+            ):
+                return "Raydium CPMM"
+            elif current == RAYDIUM_V4 and "initialize2" in low:
+                return "Raydium V4"
     return None
 
 
@@ -1000,7 +1007,7 @@ async def check_mint_freeze(session, token_mint):
         "method": "getAccountInfo",
         "params": [token_mint, {"encoding": "jsonParsed"}],
     }
-    for _ in range(3):
+    for _ in range(2):
         try:
             async with session.post(rpc_url(), json=payload, timeout=12) as resp:
                 data = await resp.json()
@@ -1026,6 +1033,7 @@ async def check_mint_freeze(session, token_mint):
 
 
 async def fetch_pool_info(session, signature, pool_type):
+    await asyncio.sleep(1.5)
     payload = {
         "jsonrpc": "2.0",
         "id": 1,
@@ -1035,7 +1043,7 @@ async def fetch_pool_info(session, signature, pool_type):
             {"encoding": "jsonParsed", "maxSupportedTransactionVersion": 1},
         ],
     }
-    for _ in range(4):
+    for _ in range(3):
         try:
             async with session.post(rpc_url(), json=payload, timeout=15) as resp:
                 data = await resp.json()
@@ -1064,8 +1072,6 @@ async def fetch_pool_info(session, signature, pool_type):
 
                     if prog_id == RAYDIUM_CPMM and len(accounts) >= 6:
                         pool_id, token_a, token_b = accounts[3], accounts[4], accounts[5]
-                    elif prog_id == RAYDIUM_CLMM and len(accounts) >= 5:
-                        pool_id, token_a, token_b = accounts[2], accounts[3], accounts[4]
                     elif prog_id == RAYDIUM_V4 and len(accounts) >= 10:
                         pool_id, token_a, token_b = accounts[4], accounts[8], accounts[9]
                     else:
@@ -1136,8 +1142,7 @@ async def listen_raydium(application):
     ws_url = f"wss://mainnet.helius-rpc.com/?api-key={HELIUS_API_KEY}"
     programs = [
         (1, RAYDIUM_CPMM),
-        (2, RAYDIUM_CLMM),
-        (3, RAYDIUM_V4),
+        (2, RAYDIUM_V4),
     ]
 
     async with aiohttp.ClientSession() as session:
