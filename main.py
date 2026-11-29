@@ -1,29 +1,29 @@
 import os
 import threading
-from http.server import BaseHTTPRequestHandler, HTTPServer
+import asyncio
+from flask import Flask
 from telegram import Update
 from telegram.ext import ApplicationBuilder, CommandHandler, ContextTypes
 
-TOKEN = os.environ.get("BOT_TOKEN")
+TOKEN = os.getenv("BOT_TOKEN") or os.getenv("TELEGRAM_TOKEN") or "PASTE_YOUR_TOKEN_HERE"
+
+app = Flask(__name__)
+
+@app.route('/')
+def home():
+    return "Vena Bot Live!"
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("Assalam-o-Alaikum M Ahmad! Vena Sol Bot Live Hai 🔥")
+    await update.message.reply_text("Vena Sol Bot Chal Gaya! ✅")
 
-# Render ko khush karne ke liye chota web server
-def keep_alive():
-    port = int(os.environ.get("PORT", 10000))
-    class Handler(BaseHTTPRequestHandler):
-        def do_GET(self):
-            self.send_response(200)
-            self.end_headers()
-            self.wfile.write(b"Bot is Live!")
-        def log_message(self, *args):
-            pass
-    HTTPServer(("0.0.0.0", port), Handler).serve_forever()
+def run_bot():
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    application = ApplicationBuilder().token(TOKEN).build()
+    application.add_handler(CommandHandler("start", start))
+    loop.run_until_complete(application.run_polling())
 
 if __name__ == "__main__":
-    threading.Thread(target=keep_alive, daemon=True).start()
-    print("Vena Sol Bot Chal Gaya...")
-    app = ApplicationBuilder().token(TOKEN).build()
-    app.add_handler(CommandHandler("start", start))
-    app.run_polling()
+    threading.Thread(target=run_bot, daemon=True).start()
+    port = int(os.environ.get("PORT", 10000))
+    app.run(host="0.0.0.0", port=port)
