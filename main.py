@@ -6,8 +6,13 @@ import asyncio
 import aiohttp
 import websockets
 from flask import Flask
-from telegram import Update
-from telegram.ext import ApplicationBuilder, CommandHandler, ContextTypes
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.ext import (
+    ApplicationBuilder,
+    CommandHandler,
+    CallbackQueryHandler,
+    ContextTypes,
+)
 
 TOKEN = os.getenv("BOT_TOKEN") or os.getenv("TELEGRAM_TOKEN") or "PASTE_YOUR_TOKEN_HERE"
 HELIUS_API_KEY = os.getenv("HELIUS_API_KEY", "").strip()
@@ -19,8 +24,11 @@ RAYDIUM_V4 = "675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8"
 RAYDIUM_LOCKER = "LockrWmn6K5twhz3y9w1dQERbmgSaRkfnTeTKbpofwE"
 WSOL = "So11111111111111111111111111111111111111112"
 
+ALERT_TIMEOUT_SEC = 120
+
 seen_signatures = set()
 background_tasks = set()
+pending_alerts = {}
 
 scanner_stats = {
     "ws_status": "Starting...",
@@ -28,6 +36,9 @@ scanner_stats = {
     "pools_detected": 0,
     "skipped_unsafe": 0,
     "alerts_sent": 0,
+    "confirmed_buys": 0,
+    "rejected": 0,
+    "expired": 0,
     "last_error": "None",
 }
 
@@ -43,12 +54,14 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not ACTIVE_CHAT_ID:
         ACTIVE_CHAT_ID = chat_id
 
-    status = "Raydium Scanner + Safety Filter ON ✅" if HELIUS_API_KEY else "HELIUS_API_KEY missing ⚠️"
+    status = "Raydium Scanner + Safety + YES/NO ON ✅" if HELIUS_API_KEY else "HELIUS_API_KEY missing ⚠️"
     await update.message.reply_text(
         f"Vena Sol Bot Chal Gaya! ✅\n"
         f"Status: {status}\n"
         f"Tumhara CHAT_ID: {chat_id}\n\n"
-        f"Live scanner check karne ke liye /status bhejo."
+        f"Commands:\n"
+        f"/status - Live scanner stats\n"
+        f"/test - Dummy coin alert + 2 min timer test"
     )
 
 async def status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -59,10 +72,171 @@ async def status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"<b>New Pools Detected:</b> {scanner_stats['pools_detected']}\n"
         f"<b>Unsafe Skipped (Mint/Freeze ON):</b> {scanner_stats['skipped_unsafe']}\n"
         f"<b>Safe Alerts Sent:</b> {scanner_stats['alerts_sent']}\n"
-        f"<b>Active Chat ID:</b> {ACTIVE_CHAT_ID or 'Not Set'}\n"
+        f"<b>YES (Confirmed):</b> {scanner_stats['confirmed_buys']}\n"
+        f"<b>NO (Skipped):</b> {scanner_stats['rejected']}\n"
+        f"<b>Expired (Deleted):</b> {scanner_stats['expired']}\n"
+        f"<b>Pending Alerts:</b> {len(pending_alerts)}\n"
         f"<b>Last Error:</b> {scanner_stats['last_error']}",
         parse_mode="HTML",
     )
+
+async def test_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    global ACTIVE_CHAT_ID
+    if not ACTIVE_CHAT_ID:
+        ACTIVE_CHAT_ID = str(update.effective_chat.id)
+
+    await send_trade_alert(
+        context.application,
+        token_mint="TEST111111111111111111111111111111111111111",
+        pool_id="TESTPOOL11111111111111111111111111111111111",
+        age_sec=2,
+        p_type="Raydium CPMM (TEST)",
+        initial_sol=0.85,
+        lp_locked=True,
+        is_test=True,
+    )
+
+async def expire_alert(application, alert_id):
+    try:
+        await asyncio.sleep(ALERT_TIMEOUT_SEC)
+        alert = pending_alerts.pop(alert_id, None)
+        if not alert:
+            return
+        try:
+            await application.bot.delete_message(
+                chat_id=alert["chat_id"],
+                message_id=alert["message_id"],
+            )
+        except Exception as e:
+            print("Delete expired msg failed:", e, flush=True)
+        scanner_stats["expired"] += 1
+        print(f"Alert expired & deleted: {alert['token_mint']}", flush=True)
+    except asyncio.CancelledError:
+        pass
+
+async def send_trade_alert(
+    application, token_mint, pool_id, age_sec, p_type, initial_sol, lp_locked, is_test=False
+):
+    if not ACTIVE_CHAT_ID:
+        scanner_stats["last_error"] = "CHAT_ID not set"
+        return
+
+    trade_size = 0.005 if initial_sol < 0.5 else 0.01
+    lock_text = "Locked ✅" if lp_locked else "Unlocked ⚠️ (Chalega)"
+    photon_url = f"https://photon-sol.tinyastro.io/en/lp/{pool_id}"
+    alert_id = str(int(time.time() * 1000))
+
+    msg = (
+        f"<b>Naya Safe {p_type} Coin!</b>\n\n"
+        f"<b>Token Address:</b>\n<code>{token_mint}</code>\n\n"
+        f"<b>Pair Age:</b> {age_sec} seconds\n"
+        f"<b>Initial Liquidity:</b> {initial_sol} SOL\n"
+        f"<b>Mint:</b> BAND ✅\n"
+        f"<b>Freeze:</b> BAND ✅\n"
+        f"<b>LP Lock:</b> {lock_text}\n"
+        f"<b>Trade Size:</b> {trade_size} SOL\n\n"
+        f"<b>Photon:</b> <a href=\"{photon_url}\">Photon pe Dekho</a>\n\n"
+        f"⏳ <i>2 minute me jawab do, warna message delete aur coin EXPIRED ho jayega.</i>"
+    )
+
+    keyboard = InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton(
+                    f"✅ YES - Buy ({trade_size} SOL)",
+                    callback_data=f"buy:{alert_id}",
+                ),
+                InlineKeyboardButton(
+                    "❌ NO - Skip",
+                    callback_data=f"no:{alert_id}",
+                ),
+            ]
+        ]
+    )
+
+    try:
+        sent_msg = await application.bot.send_message(
+            chat_id=ACTIVE_CHAT_ID,
+            text=msg,
+            parse_mode="HTML",
+            disable_web_page_preview=True,
+            reply_markup=keyboard,
+        )
+        expire_task = asyncio.create_task(expire_alert(application, alert_id))
+        background_tasks.add(expire_task)
+        expire_task.add_done_callback(background_tasks.discard)
+
+        pending_alerts[alert_id] = {
+            "chat_id": ACTIVE_CHAT_ID,
+            "message_id": sent_msg.message_id,
+            "token_mint": token_mint,
+            "pool_id": pool_id,
+            "p_type": p_type,
+            "initial_sol": initial_sol,
+            "trade_size": trade_size,
+            "is_test": is_test,
+            "task": expire_task,
+        }
+
+        if not is_test:
+            scanner_stats["alerts_sent"] += 1
+        print(f"Alert sent with YES/NO for {token_mint} ({initial_sol} SOL)", flush=True)
+    except Exception as e:
+        scanner_stats["last_error"] = f"TG send: {e}"
+        print("Telegram send error:", e, flush=True)
+
+async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+
+    data = query.data or ""
+    if ":" not in data:
+        return
+
+    action, alert_id = data.split(":", 1)
+    alert = pending_alerts.pop(alert_id, None)
+
+    if not alert:
+        try:
+            await query.message.delete()
+        except Exception:
+            pass
+        return
+
+    task = alert.get("task")
+    if task and not task.done():
+        task.cancel()
+
+    if action == "no":
+        scanner_stats["rejected"] += 1
+        try:
+            await query.message.delete()
+        except Exception as e:
+            print("Delete on NO failed:", e, flush=True)
+        return
+
+    if action == "buy":
+        scanner_stats["confirmed_buys"] += 1
+        photon_url = f"https://photon-sol.tinyastro.io/en/lp/{alert['pool_id']}"
+        mode_note = (
+            "<i>(Test Mode — real trade nahi lagi)</i>"
+            if alert["is_test"]
+            else "<i>(Step 4 pending — Wallet connect hone ke baad yahan Auto-Buy + Auto-Sell chalega)</i>"
+        )
+        confirmed_msg = (
+            f"<b>✅ BUY CONFIRMED!</b>\n\n"
+            f"<b>Token Address:</b>\n<code>{alert['token_mint']}</code>\n\n"
+            f"<b>Trade Size:</b> {alert['trade_size']} SOL\n"
+            f"<b>Initial Liquidity:</b> {alert['initial_sol']} SOL\n"
+            f"<b>Targets:</b> +30% (50% sell) | +100% (Full) | -30% (SL)\n"
+            f"<b>Photon:</b> <a href=\"{photon_url}\">Photon pe Dekho</a>\n\n"
+            f"{mode_note}"
+        )
+        await query.edit_message_text(
+            text=confirmed_msg,
+            parse_mode="HTML",
+            disable_web_page_preview=True,
+        )
 
 def detect_pool_type(logs):
     stack = []
@@ -238,39 +412,11 @@ async def handle_new_pool(application, session, signature, pool_type):
     mint_disabled, freeze_disabled = safety
     if not mint_disabled or not freeze_disabled:
         scanner_stats["skipped_unsafe"] += 1
-        print(
-            f"Skipped unsafe {token_mint} | MintOff={mint_disabled} FreezeOff={freeze_disabled}",
-            flush=True,
-        )
         return
 
-    trade_size = "0.005 SOL" if initial_sol < 0.5 else "0.01 SOL"
-    lock_text = "Locked ✅" if lp_locked else "Unlocked ⚠️ (Chalega)"
-    photon_url = f"https://photon-sol.tinyastro.io/en/lp/{pool_id}"
-
-    msg = (
-        f"<b>Naya Safe {p_type} Coin!</b>\n\n"
-        f"<b>Token Address:</b>\n<code>{token_mint}</code>\n\n"
-        f"<b>Pair Age:</b> {age_sec} seconds\n"
-        f"<b>Initial Liquidity:</b> {initial_sol} SOL\n"
-        f"<b>Mint:</b> BAND ✅\n"
-        f"<b>Freeze:</b> BAND ✅\n"
-        f"<b>LP Lock:</b> {lock_text}\n"
-        f"<b>Trade Size:</b> {trade_size}\n\n"
-        f"<b>Photon:</b> <a href=\"{photon_url}\">Photon pe Dekho</a>"
+    await send_trade_alert(
+        application, token_mint, pool_id, age_sec, p_type, initial_sol, lp_locked
     )
-    try:
-        await application.bot.send_message(
-            chat_id=ACTIVE_CHAT_ID,
-            text=msg,
-            parse_mode="HTML",
-            disable_web_page_preview=True,
-        )
-        scanner_stats["alerts_sent"] += 1
-        print(f"Safe alert sent for {token_mint} ({initial_sol} SOL)", flush=True)
-    except Exception as e:
-        scanner_stats["last_error"] = f"TG send: {e}"
-        print("Telegram send error:", e, flush=True)
 
 async def listen_raydium(application):
     if not HELIUS_API_KEY:
@@ -359,6 +505,8 @@ def run_bot():
     )
     application.add_handler(CommandHandler("start", start))
     application.add_handler(CommandHandler("status", status_cmd))
+    application.add_handler(CommandHandler("test", test_cmd))
+    application.add_handler(CallbackQueryHandler(handle_button))
     application.run_polling(stop_signals=None)
 
 if __name__ == "__main__":
