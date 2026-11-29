@@ -8,6 +8,10 @@ import aiohttp
 import websockets
 from flask import Flask
 from solders.keypair import Keypair
+from solders.pubkey import Pubkey
+from solders.hash import Hash
+from solders.instruction import Instruction, AccountMeta
+from solders.message import MessageV0
 from solders.transaction import VersionedTransaction
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import (
@@ -28,6 +32,9 @@ RAYDIUM_CLMM = "CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK"
 RAYDIUM_V4 = "675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8"
 RAYDIUM_LOCKER = "LockrWmn6K5twhz3y9w1dQERbmgSaRkfnTeTKbpofwE"
 WSOL = "So11111111111111111111111111111111111111112"
+
+SPL_TOKEN_PROGRAM = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+TOKEN_2022_PROGRAM = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"
 
 ALERT_TIMEOUT_SEC = 120
 SLIPPAGE_BPS = 1500
@@ -68,6 +75,17 @@ def home():
 
 def rpc_url():
     return f"https://mainnet.helius-rpc.com/?api-key={HELIUS_API_KEY}"
+
+
+def quick_menu_keyboard():
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("💰 Reclaim Rent", callback_data="reclaim:now"),
+                InlineKeyboardButton("🗑️ Clear Chat", callback_data="del:now"),
+            ]
+        ]
+    )
 
 
 async def get_sol_balance(session):
@@ -118,6 +136,163 @@ async def get_token_raw_balance(session, token_mint):
             return total
     except Exception:
         return 0
+
+
+async def find_empty_token_accounts(session):
+    if not WALLET_KEYPAIR:
+        return []
+
+    owner_str = str(WALLET_KEYPAIR.pubkey())
+    active_mints = {t["token_mint"] for t in active_trades.values()}
+    empty_accounts = []
+
+    for prog_id in (SPL_TOKEN_PROGRAM, TOKEN_2022_PROGRAM):
+        payload = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "getTokenAccountsByOwner",
+            "params": [
+                owner_str,
+                {"programId": prog_id},
+                {"encoding": "jsonParsed"},
+            ],
+        }
+        try:
+            async with session.post(rpc_url(), json=payload, timeout=15) as resp:
+                data = await resp.json()
+                accounts = (data.get("result") or {}).get("value") or []
+                for acc in accounts:
+                    acc_pubkey = acc.get("pubkey")
+                    acc_obj = acc.get("account") or {}
+                    lamports = int(acc_obj.get("lamports", 0))
+                    info = (
+                        (acc_obj.get("data") or {})
+                        .get("parsed", {})
+                        .get("info", {})
+                    )
+                    if not acc_pubkey or not info:
+                        continue
+
+                    amt = (info.get("tokenAmount") or {}).get("amount", "0")
+                    state = info.get("state", "")
+                    mint = info.get("mint", "")
+                    close_auth = info.get("closeAuthority")
+
+                    if amt != "0" or state == "frozen" or mint in active_mints:
+                        continue
+                    if close_auth and close_auth != owner_str:
+                        continue
+
+                    empty_accounts.append((acc_pubkey, prog_id, lamports))
+        except Exception as e:
+            print("Empty accounts fetch error:", e, flush=True)
+
+    return empty_accounts
+
+
+async def reclaim_empty_accounts(session):
+    if not WALLET_KEYPAIR:
+        return 0, 0.0, [], "Wallet connected nahi hai."
+
+    empty_accounts = await find_empty_token_accounts(session)
+    if not empty_accounts:
+        return 0, 0.0, [], None
+
+    owner_pubkey = WALLET_KEYPAIR.pubkey()
+    closed_count = 0
+    total_lamports = 0
+    tx_sigs = []
+
+    for i in range(0, len(empty_accounts), 15):
+        batch = empty_accounts[i : i + 15]
+        bh_payload = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "getLatestBlockhash",
+            "params": [{"commitment": "confirmed"}],
+        }
+        try:
+            async with session.post(rpc_url(), json=bh_payload, timeout=12) as resp:
+                bh_data = await resp.json()
+                blockhash = (
+                    (bh_data.get("result") or {})
+                    .get("value", {})
+                    .get("blockhash")
+                )
+                if not blockhash:
+                    return closed_count, total_lamports / 1e9, tx_sigs, "Blockhash nahi mila"
+
+            ixs = []
+            batch_lamports = 0
+            for acc_str, prog_str, lamports in batch:
+                ix = Instruction(
+                    Pubkey.from_string(prog_str),
+                    bytes([9]),
+                    [
+                        AccountMeta(Pubkey.from_string(acc_str), False, True),
+                        AccountMeta(owner_pubkey, False, True),
+                        AccountMeta(owner_pubkey, True, False),
+                    ],
+                )
+                ixs.append(ix)
+                batch_lamports += lamports
+
+            msg = MessageV0.try_compile(
+                payer=owner_pubkey,
+                instructions=ixs,
+                address_lookup_table_accounts=[],
+                recent_blockhash=Hash.from_string(blockhash),
+            )
+            tx = VersionedTransaction(msg, [WALLET_KEYPAIR])
+            tx_b64 = base64.b64encode(bytes(tx)).decode("utf-8")
+
+            send_payload = {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "sendTransaction",
+                "params": [
+                    tx_b64,
+                    {"encoding": "base64", "skipPreflight": False, "maxRetries": 3},
+                ],
+            }
+            async with session.post(rpc_url(), json=send_payload, timeout=15) as resp:
+                res = await resp.json()
+                if "error" in res:
+                    return closed_count, total_lamports / 1e9, tx_sigs, str(res["error"])
+                sig = res.get("result")
+                if sig:
+                    tx_sigs.append(sig)
+                    closed_count += len(batch)
+                    total_lamports += batch_lamports
+        except Exception as e:
+            return closed_count, total_lamports / 1e9, tx_sigs, str(e)
+
+    return closed_count, round(total_lamports / 1e9, 5), tx_sigs, None
+
+
+async def delete_recent_messages(bot, chat_id, from_message_id, count=60):
+    start_id = max(1, from_message_id - count + 1)
+    msg_ids = list(range(start_id, from_message_id + 1))
+
+    try:
+        await bot.delete_messages(chat_id=chat_id, message_ids=msg_ids)
+        return
+    except Exception:
+        pass
+
+    for mid in reversed(msg_ids):
+        try:
+            await bot.delete_message(chat_id=chat_id, message_id=mid)
+        except Exception:
+            pass
+
+
+async def auto_delete_temp_msg(bot, chat_id, message_id, delay=3):
+    await asyncio.sleep(delay)
+    try:
+        await bot.delete_message(chat_id=chat_id, message_id=message_id)
+    except Exception:
+        pass
 
 
 async def get_jupiter_quote(session, input_mint, output_mint, raw_amount):
@@ -220,7 +395,6 @@ async def monitor_trade(application, trade_id):
                 trade["last_pnl"] = round(pnl_pct, 2)
                 trade["last_val_sol"] = round(out_sol, 5)
 
-                # Rule 6: +30% pe 50% Sell
                 if not trade["tp1_hit"] and pnl_pct >= 30.0:
                     sell_amt = raw_bal // 2
                     sig, err = await execute_jupiter_swap(
@@ -247,7 +421,6 @@ async def monitor_trade(application, trade_id):
                     else:
                         print("TP1 sell failed:", err, flush=True)
 
-                # Rule 6: TP1 ke baad +100% (Full Exit) ya 0% (Breakeven)
                 elif trade["tp1_hit"] and (pnl_pct >= 100.0 or pnl_pct <= 0.0):
                     reason = (
                         f"🚀 TP2 HIT (+{pnl_pct:.1f}%) — FULL EXIT!"
@@ -274,7 +447,6 @@ async def monitor_trade(application, trade_id):
                     else:
                         print("TP2/BE sell failed:", err, flush=True)
 
-                # Rule 7: -30% Stop Loss (Full Sell)
                 elif not trade["tp1_hit"] and pnl_pct <= -30.0:
                     sig, err = await execute_jupiter_swap(
                         session, trade["token_mint"], WSOL, raw_bal
@@ -317,8 +489,11 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"Commands:\n"
         f"/wallet - Wallet address aur SOL balance\n"
         f"/trades - Active trades aur live PnL\n"
+        f"/reclaim - Khaali lockers close karke SOL wapas lo\n"
+        f"/del - Pichli chats delete karo\n"
         f"/status - Live scanner stats\n"
-        f"/test - Dummy alert test"
+        f"/test - Dummy alert test",
+        reply_markup=quick_menu_keyboard(),
     )
 
 
@@ -337,7 +512,60 @@ async def wallet_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"<b>Address:</b>\n<code>{WALLET_KEYPAIR.pubkey()}</code>\n\n"
         f"<b>Balance:</b> {bal if bal is not None else 'Error'} SOL",
         parse_mode="HTML",
+        reply_markup=quick_menu_keyboard(),
     )
+
+
+async def run_reclaim_flow(send_fn, edit_fn):
+    if not WALLET_KEYPAIR:
+        await send_fn("Wallet connected nahi hai ⚠️")
+        return
+
+    status_msg = await send_fn("⏳ Khaali lockers check ho rahe hain...")
+    async with aiohttp.ClientSession() as session:
+        count, sol_amt, sigs, err = await reclaim_empty_accounts(session)
+
+    if err and count == 0:
+        await edit_fn(status_msg, f"❌ Reclaim failed: {err}")
+        return
+
+    if count == 0:
+        await edit_fn(status_msg, "Koi khaali locker nahi hai ✅")
+        return
+
+    tx_links = "\n".join(
+        f"• <a href=\"https://solscan.io/tx/{s}\">Solscan Tx {idx + 1}</a>"
+        for idx, s in enumerate(sigs)
+    )
+    await edit_fn(
+        status_msg,
+        f"<b>✅ Claimed Successfully!</b>\n\n"
+        f"<b>Lockers Closed:</b> {count}\n"
+        f"<b>Reclaimed SOL:</b> ~{sol_amt} SOL\n\n"
+        f"{tx_links}",
+        parse_mode="HTML",
+        disable_web_page_preview=True,
+    )
+
+
+async def reclaim_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    async def send_fn(text):
+        return await update.message.reply_text(text)
+
+    async def edit_fn(msg, text, **kwargs):
+        await msg.edit_text(text, **kwargs)
+
+    await run_reclaim_flow(send_fn, edit_fn)
+
+
+async def del_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    chat_id = update.effective_chat.id
+    msg_id = update.effective_message.message_id
+    await delete_recent_messages(context.bot, chat_id, msg_id, count=60)
+    done_msg = await context.bot.send_message(chat_id=chat_id, text="🗑️ Last chats delete ho gayin!")
+    task = asyncio.create_task(auto_delete_temp_msg(context.bot, chat_id, done_msg.message_id, 3))
+    background_tasks.add(task)
+    task.add_done_callback(background_tasks.discard)
 
 
 async def trades_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -484,7 +712,32 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     action, target_id = data.split(":", 1)
 
-    # Manual Emergency Sell
+    if action == "reclaim":
+        async def send_fn(text):
+            return await context.bot.send_message(
+                chat_id=query.message.chat_id, text=text
+            )
+
+        async def edit_fn(msg, text, **kwargs):
+            await msg.edit_text(text, **kwargs)
+
+        await run_reclaim_flow(send_fn, edit_fn)
+        return
+
+    if action == "del":
+        chat_id = query.message.chat_id
+        msg_id = query.message.message_id
+        await delete_recent_messages(context.bot, chat_id, msg_id, count=60)
+        done_msg = await context.bot.send_message(
+            chat_id=chat_id, text="🗑️ Last chats delete ho gayin!"
+        )
+        task = asyncio.create_task(
+            auto_delete_temp_msg(context.bot, chat_id, done_msg.message_id, 3)
+        )
+        background_tasks.add(task)
+        task.add_done_callback(background_tasks.discard)
+        return
+
     if action == "sell":
         trade = active_trades.get(target_id)
         if not trade:
@@ -514,7 +767,6 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await query.edit_message_text(f"❌ Manual Sell failed: {err}")
         return
 
-    # YES / NO Alert Buttons
     alert = pending_alerts.pop(target_id, None)
     if not alert:
         try:
@@ -879,6 +1131,8 @@ def run_bot():
     )
     application.add_handler(CommandHandler("start", start))
     application.add_handler(CommandHandler("wallet", wallet_cmd))
+    application.add_handler(CommandHandler("reclaim", reclaim_cmd))
+    application.add_handler(CommandHandler("del", del_cmd))
     application.add_handler(CommandHandler("trades", trades_cmd))
     application.add_handler(CommandHandler("status", status_cmd))
     application.add_handler(CommandHandler("test", test_cmd))
