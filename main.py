@@ -880,7 +880,7 @@ async def fetch_pool_info(session, signature, pool_type):
         "method": "getTransaction",
         "params": [
             signature,
-            {"encoding": "jsonParsed", "maxSupportedTransactionVersion": 0},
+            {"encoding": "jsonParsed", "maxSupportedTransactionVersion": 1},
         ],
     }
     for _ in range(4):
