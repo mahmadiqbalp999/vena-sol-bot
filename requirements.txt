@@ -1,6 +1,4 @@
 flask
 python-telegram-bot
+ccxt
 aiohttp
-websockets
-solders
-base58
