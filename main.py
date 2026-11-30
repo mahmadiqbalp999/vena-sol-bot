@@ -27,10 +27,9 @@ SYMBOL = "SOLUSDC"
 BASE_ASSET = "SOL"
 QUOTE_ASSET = "USDC"
 
-DIP_TRIGGER_PCT = 1.5       # -1.5% from average entry price
+DIP_TRIGGER_PCT = 1.5       # -1.5% from last order price
 TP_TARGET_PCT = 1.5         # +1.5% above average entry price
-BASELINE_ORDERS = 10        # Default scaling divisor & normal max orders/cycle
-MAX_ORDERS_MID_DEPOSIT = 15 # Extended max orders when mid-cycle deposit adds funds
+BASELINE_ORDERS = 10        # Scaling divisor for next cycle order size
 MIN_ORDER_USDC = 1.05       # Safe margin above 1 USDC minimum order size
 POLL_INTERVAL_SEC = 5
 
@@ -42,7 +41,6 @@ DEFAULT_STATE = {
     "mode": "IDLE",  # Always starts IDLE on fresh boot/restart
     "cycle_active": False,
     "locked_order_usdc": 2.0,
-    "max_orders_this_cycle": BASELINE_ORDERS,
     "orders": [],  # list of dicts: {order_id, price, qty, usdc_spent, status}
     "avg_entry_price": 0.0,
     "total_qty": 0.0,
@@ -264,13 +262,14 @@ def start_new_cycle(state: dict, lot_rules: dict) -> bool:
     free_usdc = balances["USDC"]["free"]
     order_usdc = compute_next_cycle_order_size(free_usdc)
 
-    if free_usdc < order_usdc or order_usdc < MIN_ORDER_USDC:
-        logger.info("Insufficient free USDC (%.4f) for order size %.4f", free_usdc, order_usdc)
+    if free_usdc < MIN_ORDER_USDC or order_usdc < MIN_ORDER_USDC:
+        logger.info("Insufficient free USDC (%.4f) for minimum order size %.4f", free_usdc, MIN_ORDER_USDC)
         return False
 
+    spend_usdc = min(order_usdc, free_usdc)
     price = get_ticker_price(SYMBOL)
-    qty = round_step(order_usdc / price, lot_rules["step_size"])
-    if qty <= 0:
+    qty = round_step(spend_usdc / price, lot_rules["step_size"])
+    if qty <= 0 or (qty * price) < MIN_ORDER_USDC:
         return False
 
     resp = place_limit_order("BUY", price, qty)
@@ -278,14 +277,13 @@ def start_new_cycle(state: dict, lot_rules: dict) -> bool:
 
     state["cycle_active"] = True
     state["locked_order_usdc"] = order_usdc
-    state["max_orders_this_cycle"] = BASELINE_ORDERS
     state["orders"] = [
         {
             "order_id": order_id,
             "price": price,
             "qty": qty,
             "usdc_spent": round(price * qty, 6),
-            "status": "FILLED",  # Limit at/below market or filled check in loop
+            "status": "FILLED",
         }
     ]
     recalculate_position(state)
@@ -294,35 +292,16 @@ def start_new_cycle(state: dict, lot_rules: dict) -> bool:
 
     send_telegram(
         f"🟢 *New DCA Cycle Started (`{SYMBOL}`)*\n"
-        f"• Locked Order Size: `${order_usdc:.2f} USDC`\n"
+        f"• Locked Order Size: `${order_usdc:.2f} USDC` (Unlimited orders while free USDC >= `${MIN_ORDER_USDC:.2f}`)\n"
         f"• Base Buy: `{qty}` SOL @ `${price:.4f}`\n"
         f"• Avg Entry: `${state['avg_entry_price']:.4f}` | TP (+1.5%): `${state['tp_price']:.4f}`"
     )
     return True
 
 
-def check_mid_cycle_deposit_expansion(state: dict, free_usdc: float) -> None:
-    """Allows extra safety orders at locked base size up to MAX_ORDERS_MID_DEPOSIT if extra USDC arrives."""
-    current_count = len(state["orders"])
-    if current_count >= MAX_ORDERS_MID_DEPOSIT:
-        return
-    locked_size = float(state["locked_order_usdc"])
-    if free_usdc >= locked_size and state["max_orders_this_cycle"] < MAX_ORDERS_MID_DEPOSIT:
-        possible_extra = int(free_usdc // locked_size)
-        new_cap = min(MAX_ORDERS_MID_DEPOSIT, current_count + possible_extra)
-        if new_cap > state["max_orders_this_cycle"]:
-            state["max_orders_this_cycle"] = new_cap
-            send_telegram(
-                f"➕ *Mid-Cycle Deposit Detected*\n"
-                f"• Order size remains locked at `${locked_size:.2f} USDC`\n"
-                f"• Max safety orders for this cycle extended to `{new_cap}` (cap: `{MAX_ORDERS_MID_DEPOSIT}`)"
-            )
-
-
 def process_active_cycle(state: dict, lot_rules: dict) -> None:
     balances = get_sol_usdc_balances()
     free_usdc = balances["USDC"]["free"]
-    check_mid_cycle_deposit_expansion(state, free_usdc)
 
     current_price = get_ticker_price(SYMBOL)
     open_orders = {str(o.get("orderId")): o for o in get_open_orders(SYMBOL)}
@@ -354,15 +333,17 @@ def process_active_cycle(state: dict, lot_rules: dict) -> None:
         send_telegram(msg)
         return
 
-    # Check if next -1.5% dip safety order should trigger
-    if len(state["orders"]) < state["max_orders_this_cycle"] and state["avg_entry_price"] > 0:
+    # Solution 2: No fixed order-count cap; place -1.5% dip safety buy whenever free_usdc >= MIN_ORDER_USDC
+    if state["avg_entry_price"] > 0 and free_usdc >= MIN_ORDER_USDC:
         last_order = state["orders"][-1]
         trigger_price = float(last_order["price"]) * (1.0 - DIP_TRIGGER_PCT / 100.0)
         locked_size = float(state["locked_order_usdc"])
+        spend_usdc = min(locked_size, free_usdc)
 
-        if current_price <= trigger_price and free_usdc >= locked_size:
-            qty = round_step(locked_size / current_price, lot_rules["step_size"])
-            if qty > 0:
+        if current_price <= trigger_price and spend_usdc >= MIN_ORDER_USDC:
+            qty = round_step(spend_usdc / current_price, lot_rules["step_size"])
+            actual_usdc = round(current_price * qty, 6)
+            if qty > 0 and actual_usdc >= MIN_ORDER_USDC:
                 resp = place_limit_order("BUY", current_price, qty)
                 order_id = str(resp.get("orderId", ""))
                 state["orders"].append(
@@ -370,7 +351,7 @@ def process_active_cycle(state: dict, lot_rules: dict) -> None:
                         "order_id": order_id,
                         "price": current_price,
                         "qty": qty,
-                        "usdc_spent": round(current_price * qty, 6),
+                        "usdc_spent": actual_usdc,
                         "status": "FILLED",
                     }
                 )
@@ -380,7 +361,8 @@ def process_active_cycle(state: dict, lot_rules: dict) -> None:
 
                 send_telegram(
                     f"📉 *Safety Order #{len(state['orders'])} Executed (`{SYMBOL}`)*\n"
-                    f"• Buy: `{qty}` SOL @ `${current_price:.4f}` (`${locked_size:.2f} USDC`)\n"
+                    f"• Buy: `{qty}` SOL @ `${current_price:.4f}` (`${actual_usdc:.4f} USDC`)\n"
+                    f"• Remaining Free USDC: `${max(0.0, free_usdc - actual_usdc):.4f}`\n"
                     f"• New Avg Entry: `${state['avg_entry_price']:.4f}` | New TP: `${state['tp_price']:.4f}`"
                 )
 
@@ -435,7 +417,7 @@ def format_status_message(state: dict) -> str:
         mode_text = "▶️ *RUNNING* — Active DCA trading mode."
 
     cycle_info = (
-        f"Active Cycle Orders: `{len(state['orders'])}/{state['max_orders_this_cycle']}` | "
+        f"Active Cycle Orders: `{len(state['orders'])}` (No Cap, USDC-bound) | "
         f"Locked Size: `${state['locked_order_usdc']:.2f}` | "
         f"Avg Entry: `${state['avg_entry_price']:.4f}` | "
         f"TP: `${state['tp_price']:.4f}`"
