@@ -1,4 +1,5 @@
 flask
+requests
 python-telegram-bot
 ccxt
 aiohttp
