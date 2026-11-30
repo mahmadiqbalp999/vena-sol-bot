@@ -1,475 +1,571 @@
+import hashlib
+import hmac
+import json
+import logging
 import os
-import time
 import threading
-import asyncio
-import ccxt.async_support as ccxt
+import time
+from urllib.parse import urlencode
+
 from flask import Flask
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
-from telegram.ext import (
-    ApplicationBuilder,
-    CommandHandler,
-    CallbackQueryHandler,
-    ContextTypes,
+import requests
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
 )
+logger = logging.getLogger("vena-mexc-live")
 
-TOKEN = os.getenv("BOT_TOKEN") or os.getenv("TELEGRAM_TOKEN") or ""
-ACTIVE_CHAT_ID = os.getenv("CHAT_ID", "").strip()
+# ================= CONFIG & ENV =================
+TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+TELEGRAM_CHAT_ID = str(os.environ.get("TELEGRAM_CHAT_ID", "")).strip()
+MEXC_API_KEY = os.environ.get("MEXC_API_KEY", "").strip()
+MEXC_API_SECRET = os.environ.get("MEXC_API_SECRET", "").strip()
 
-EXCHANGE_ID = "mexc"
-SYMBOL = "SOL/USDT"
+MEXC_BASE_URL = "https://api.mexc.com"
+SYMBOL = "SOLUSDC"
+BASE_ASSET = "SOL"
+QUOTE_ASSET = "USDC"
 
-INITIAL_USDT = 20.0
-ORDER_USDT = 2.0
-DIP_STEP_PCT = 1.5       # Har -1.5% dip par agla $2 safety order
-TP_PCT = 1.5             # Average price se +1.5% upar ALL orders ek saath sell
-MAKER_FEE_RATE = 0.0     # MEXC Spot Maker Fee = 0%
-MAX_ORDERS = 10          # 10 x $2 = $20 max per cycle
-POLL_INTERVAL_SEC = 10
+DIP_TRIGGER_PCT = 1.5       # -1.5% from average entry price
+TP_TARGET_PCT = 1.5         # +1.5% above average entry price
+BASELINE_ORDERS = 10        # Default scaling divisor & normal max orders/cycle
+MAX_ORDERS_MID_DEPOSIT = 15 # Extended max orders when mid-cycle deposit adds funds
+MIN_ORDER_USDC = 1.05       # Safe margin above 1 USDC minimum order size
+POLL_INTERVAL_SEC = 5
 
-background_tasks = set()
-state_lock = asyncio.Lock()
+STATE_FILE = "bot_state.json"
+STATE_LOCK = threading.Lock()
 
-dca_state = {
-    "status": "Starting...",
-    "last_price": 0.0,
-    "usdt_balance": INITIAL_USDT,
-    "cycle_num": 1,
-    "orders": [],        # list of dicts: num, buy_price, sol_qty, cost_usdt, time
-    "total_buys": 0,
+# States: IDLE | RUNNING | STOP_AFTER_CYCLE
+DEFAULT_STATE = {
+    "mode": "IDLE",  # Always starts IDLE on fresh boot/restart
+    "cycle_active": False,
+    "locked_order_usdc": 2.0,
+    "max_orders_this_cycle": BASELINE_ORDERS,
+    "orders": [],  # list of dicts: {order_id, price, qty, usdc_spent, status}
+    "avg_entry_price": 0.0,
+    "total_qty": 0.0,
+    "total_usdc_cost": 0.0,
+    "tp_order_id": None,
+    "tp_price": 0.0,
     "completed_cycles": 0,
-    "realized_profit_usdt": 0.0,
-    "scans": 0,
-    "last_error": "None",
+    "last_update_id": 0,
 }
 
 app = Flask(__name__)
 
 
 @app.route("/")
-def home():
-    return "Vena MEXC DCA Paper-Bot Live!"
+def health_check():
+    return "Vena MEXC SOL/USDC DCA Live Bot Running", 200
 
 
-def quick_menu_keyboard():
-    return InlineKeyboardMarkup(
-        [
-            [
-                InlineKeyboardButton("📊 Status", callback_data="status:now"),
-                InlineKeyboardButton("📋 Cycle Orders", callback_data="orders:now"),
-            ],
-            [
-                InlineKeyboardButton("🔄 Reset $20", callback_data="reset:now"),
-                InlineKeyboardButton("🗑️ Clear Chat", callback_data="del:now"),
-            ],
-        ]
-    )
-
-
-async def delete_recent_messages(bot, chat_id, from_message_id, count=60):
-    start_id = max(1, from_message_id - count + 1)
-    msg_ids = list(range(start_id, from_message_id + 1))
-
-    try:
-        await bot.delete_messages(chat_id=chat_id, message_ids=msg_ids)
-        return
-    except Exception:
-        pass
-
-    for mid in reversed(msg_ids):
+# ================= STATE PERSISTENCE =================
+def load_state() -> dict:
+    state = json.loads(json.dumps(DEFAULT_STATE))
+    if os.path.exists(STATE_FILE):
         try:
-            await bot.delete_message(chat_id=chat_id, message_id=mid)
-        except Exception:
-            pass
+            with open(STATE_FILE, "r", encoding="utf-8") as f:
+                saved = json.load(f)
+            if isinstance(saved, dict):
+                state.update(saved)
+        except Exception as e:
+            logger.error("Failed to load %s: %s", STATE_FILE, e)
+    # Rule: Bot always starts in IDLE / Paused mode on boot/restart
+    state["mode"] = "IDLE"
+    return state
 
 
-async def auto_delete_temp_msg(bot, chat_id, message_id, delay=3):
-    await asyncio.sleep(delay)
-    try:
-        await bot.delete_message(chat_id=chat_id, message_id=message_id)
-    except Exception:
-        pass
+def save_state(state: dict) -> None:
+    tmp_file = f"{STATE_FILE}.tmp"
+    with open(tmp_file, "w", encoding="utf-8") as f:
+        json.dump(state, f, indent=2)
+    os.replace(tmp_file, STATE_FILE)
 
 
-def get_cycle_metrics():
-    orders = dca_state["orders"]
-    price = dca_state["last_price"]
-    if not orders:
-        return {
-            "count": 0,
-            "invested": 0.0,
-            "sol_qty": 0.0,
-            "avg_price": 0.0,
-            "tp_price": 0.0,
-            "next_buy": 0.0,
-            "unreal_pnl": 0.0,
-            "unreal_pct": 0.0,
-            "total_equity": dca_state["usdt_balance"],
+# ================= TELEGRAM HELPERS =================
+def send_telegram(text: str, chat_id: str | None = None, with_keyboard: bool = False) -> None:
+    target_chat = chat_id or TELEGRAM_CHAT_ID
+    if not TELEGRAM_BOT_TOKEN or not target_chat:
+        logger.warning("Telegram token or chat_id missing; message: %s", text)
+        return
+
+    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+    payload = {
+        "chat_id": target_chat,
+        "text": text,
+        "parse_mode": "Markdown",
+    }
+    if with_keyboard:
+        # Live mode: No Reset button; dedicated Wallet button included
+        payload["reply_markup"] = {
+            "keyboard": [
+                [{"text": "/start"}, {"text": "/stop"}],
+                [{"text": "/status"}, {"text": "Wallet"}],
+            ],
+            "resize_keyboard": True,
         }
 
-    invested = sum(o["cost_usdt"] for o in orders)
-    sol_qty = sum(o["sol_qty"] for o in orders)
-    avg_price = invested / sol_qty if sol_qty > 0 else 0.0
-    tp_price = avg_price * (1.0 + TP_PCT / 100.0)
-    last_buy_price = orders[-1]["buy_price"]
-    next_buy = last_buy_price * (1.0 - DIP_STEP_PCT / 100.0)
-
-    sol_value = sol_qty * price if price > 0 else invested
-    unreal_pnl = sol_value - invested
-    unreal_pct = ((price - avg_price) / avg_price) * 100.0 if (avg_price > 0 and price > 0) else 0.0
-    total_equity = dca_state["usdt_balance"] + sol_value
-
-    return {
-        "count": len(orders),
-        "invested": invested,
-        "sol_qty": sol_qty,
-        "avg_price": avg_price,
-        "tp_price": tp_price,
-        "next_buy": next_buy,
-        "unreal_pnl": unreal_pnl,
-        "unreal_pct": unreal_pct,
-        "total_equity": total_equity,
-    }
-
-
-def format_status_text():
-    m = get_cycle_metrics()
-    price = dca_state["last_price"]
-
-    if m["count"] == 0:
-        avg_str = "Waiting..."
-        tp_str = "Waiting..."
-        nb_str = "Next scan buy"
-    else:
-        avg_str = f"${m['avg_price']:.4f}"
-        tp_str = f"${m['tp_price']:.4f}"
-        can_more = m["count"] < MAX_ORDERS and dca_state["usdt_balance"] >= ORDER_USDT - 0.001
-        nb_str = f"${m['next_buy']:.4f}" if can_more else "Max Orders Full"
-
-    u_sign = "+" if m["unreal_pnl"] >= 0 else ""
-    p_sign = "+" if m["unreal_pct"] >= 0 else ""
-    net_total = m["total_equity"] - INITIAL_USDT
-    n_sign = "+" if net_total >= 0 else ""
-
-    return (
-        f"<b>📈 MEXC SOL/USDT DCA Status (Paper Mode)</b>\n\n"
-        f"<b>Engine:</b> {dca_state['status']}\n"
-        f"<b>Cycle:</b> #{dca_state['cycle_num']} | <b>Fee:</b> 0% (Maker)\n"
-        f"<b>Live SOL Price:</b> <code>${price:.4f}</code>\n\n"
-        f"<b>Orders in Cycle:</b> {m['count']}/{MAX_ORDERS} (${m['invested']:.2f} invested)\n"
-        f"<b>Average Entry:</b> <code>{avg_str}</code>\n"
-        f"<b>All-Sell TP (+{TP_PCT}%):</b> <code>{tp_str}</code>\n"
-        f"<b>Next Dip Buy (-{DIP_STEP_PCT}%):</b> <code>{nb_str}</code>\n\n"
-        f"<b>Free USDT:</b> ${dca_state['usdt_balance']:.2f}\n"
-        f"<b>SOL Held:</b> {m['sol_qty']:.5f} SOL\n"
-        f"<b>Current Cycle PnL:</b> {u_sign}${m['unreal_pnl']:.4f} ({p_sign}{m['unreal_pct']:.2f}%)\n"
-        f"<b>Realized Profit:</b> <b>+${dca_state['realized_profit_usdt']:.4f}</b> "
-        f"({dca_state['completed_cycles']} cycles)\n"
-        f"<b>Total Equity:</b> <b>${m['total_equity']:.2f}</b> ({n_sign}${net_total:.4f})\n\n"
-        f"<b>Scans:</b> {dca_state['scans']} | <b>Error:</b> {dca_state['last_error']}"
-    )
-
-
-def format_orders_text():
-    orders = dca_state["orders"]
-    m = get_cycle_metrics()
-    if not orders:
-        return "Abhi koi active DCA order nahi hai."
-
-    lines = [
-        f"<b>📋 Cycle #{dca_state['cycle_num']} Orders ({len(orders)}/{MAX_ORDERS})</b>",
-        f"<b>Live:</b> <code>${dca_state['last_price']:.4f}</code> | "
-        f"<b>Avg:</b> <code>${m['avg_price']:.4f}</code> | "
-        f"<b>TP:</b> <code>${m['tp_price']:.4f}</code>\n",
-    ]
-    for o in orders:
-        tag = "Base" if o["num"] == 1 else f"SO#{o['num'] - 1}"
-        lines.append(
-            f"• <b>{tag}</b> | Buy: <code>${o['buy_price']:.4f}</code> | "
-            f"${o['cost_usdt']:.2f} ({o['sol_qty']:.5f} SOL)"
-        )
-    return "\n".join(lines)
-
-
-async def notify(application, text):
-    if not ACTIVE_CHAT_ID:
-        return
     try:
-        await application.bot.send_message(
-            chat_id=ACTIVE_CHAT_ID,
-            text=text,
-            parse_mode="HTML",
-            reply_markup=quick_menu_keyboard(),
-        )
+        resp = requests.post(url, json=payload, timeout=10)
+        if not resp.ok:
+            logger.error("Telegram sendMessage failed: %s", resp.text)
     except Exception as e:
-        dca_state["last_error"] = f"TG: {str(e)[:60]}"
+        logger.error("Telegram sendMessage error: %s", e)
 
 
-def execute_paper_buy(price):
-    cost = ORDER_USDT
-    net_usdt = cost * (1.0 - MAKER_FEE_RATE)
-    sol_qty = net_usdt / price
-    order_num = len(dca_state["orders"]) + 1
+# ================= MEXC SPOT API CLIENT =================
+def mexc_signed_request(method: str, path: str, params: dict | None = None) -> dict:
+    if not MEXC_API_KEY or not MEXC_API_SECRET:
+        raise RuntimeError("MEXC_API_KEY or MEXC_API_SECRET not set in environment.")
 
-    dca_state["usdt_balance"] = round(dca_state["usdt_balance"] - cost, 6)
-    dca_state["total_buys"] += 1
+    query_params = dict(params or {})
+    query_params["timestamp"] = int(time.time() * 1000)
+    query_params.setdefault("recvWindow", 5000)
 
-    order = {
-        "num": order_num,
-        "buy_price": price,
-        "sol_qty": sol_qty,
-        "cost_usdt": cost,
-        "time": time.time(),
+    query_string = urlencode(query_params)
+    signature = hmac.new(
+        MEXC_API_SECRET.encode("utf-8"),
+        query_string.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+
+    full_url = f"{MEXC_BASE_URL}{path}?{query_string}&signature={signature}"
+    headers = {"X-MEXC-APIKEY": MEXC_API_KEY}
+
+    resp = requests.request(method, full_url, headers=headers, timeout=15)
+    resp.raise_for_status()
+    data = resp.json()
+    if isinstance(data, dict) and data.get("code") not in (None, 200, 0):
+        raise RuntimeError(f"MEXC API error: {data}")
+    return data
+
+
+def get_ticker_price(symbol: str = SYMBOL) -> float:
+    resp = requests.get(
+        f"{MEXC_BASE_URL}/api/v3/ticker/price",
+        params={"symbol": symbol},
+        timeout=10,
+    )
+    resp.raise_for_status()
+    return float(resp.json()["price"])
+
+
+def get_symbol_lot_rules(symbol: str = SYMBOL) -> dict:
+    resp = requests.get(
+        f"{MEXC_BASE_URL}/api/v3/exchangeInfo",
+        params={"symbol": symbol},
+        timeout=10,
+    )
+    resp.raise_for_status()
+    symbols = resp.json().get("symbols", [])
+    if not symbols:
+        return {"step_size": 0.001, "tick_size": 0.01}
+    info = symbols[0]
+    step_size = 0.001
+    tick_size = 0.01
+    for f in info.get("filters", []):
+        if f.get("filterType") == "LOT_SIZE":
+            step_size = float(f.get("stepSize", step_size))
+        elif f.get("filterType") == "PRICE_FILTER":
+            tick_size = float(f.get("tickSize", tick_size))
+    return {"step_size": step_size, "tick_size": tick_size}
+
+
+def round_step(value: float, step: float) -> float:
+    if step <= 0:
+        return round(value, 6)
+    precision = max(0, len(str(step).rstrip("0").split(".")[1])) if "." in str(step) else 0
+    floored = (int(value / step)) * step
+    return round(floored, precision)
+
+
+def get_sol_usdc_balances() -> dict:
+    """Returns balances strictly for SOL and USDC."""
+    account = mexc_signed_request("GET", "/api/v3/account")
+    result = {
+        "SOL": {"free": 0.0, "locked": 0.0},
+        "USDC": {"free": 0.0, "locked": 0.0},
     }
-    dca_state["orders"].append(order)
-    return order
+    for asset_info in account.get("balances", []):
+        asset = asset_info.get("asset")
+        if asset in result:
+            result[asset]["free"] = float(asset_info.get("free", 0.0))
+            result[asset]["locked"] = float(asset_info.get("locked", 0.0))
+    return result
 
 
-async def run_dca_engine(application):
-    ex = ccxt.mexc({"enableRateLimit": True, "timeout": 12000})
-    dca_state["status"] = "Connecting to MEXC..."
-
-    try:
-        while True:
-            try:
-                ticker = await ex.fetch_ticker(SYMBOL)
-                price = float(ticker.get("last") or ticker.get("bid") or 0.0)
-                if price <= 0:
-                    await asyncio.sleep(POLL_INTERVAL_SEC)
-                    continue
-
-                dca_state["status"] = "Running ✅ (MEXC Live)"
-                dca_state["last_price"] = price
-                dca_state["scans"] += 1
-                dca_state["last_error"] = "None"
-
-                alert_msg = None
-
-                async with state_lock:
-                    m = get_cycle_metrics()
-
-                    # 1. Check ALL-SELL Take Profit (+1.5% above Average Entry)
-                    if m["count"] > 0 and price >= m["tp_price"]:
-                        gross_usdt = m["sol_qty"] * price
-                        net_usdt = gross_usdt * (1.0 - MAKER_FEE_RATE)
-                        profit = net_usdt - m["invested"]
-                        pct_gain = (profit / m["invested"]) * 100.0 if m["invested"] > 0 else 0.0
-
-                        dca_state["usdt_balance"] = round(
-                            dca_state["usdt_balance"] + net_usdt, 6
-                        )
-                        dca_state["completed_cycles"] += 1
-                        dca_state["realized_profit_usdt"] = round(
-                            dca_state["realized_profit_usdt"] + profit, 6
-                        )
-                        finished_cycle = dca_state["cycle_num"]
-                        dca_state["cycle_num"] += 1
-                        dca_state["orders"] = []
-
-                        alert_msg = (
-                            f"🟢 <b>DCA TP HIT — Cycle #{finished_cycle} CLOSED! (+{pct_gain:.2f}%)</b>\n\n"
-                            f"<b>Pair:</b> <code>{SYMBOL}</code> (MEXC Paper)\n"
-                            f"<b>Orders Closed:</b> {m['count']} (${m['invested']:.2f} total)\n"
-                            f"<b>Avg Buy:</b> <code>${m['avg_price']:.4f}</code> → "
-                            f"<b>Sell:</b> <code>${price:.4f}</code>\n"
-                            f"<b>Cycle Profit:</b> <b>+${profit:.4f}</b> (0% Fee)\n\n"
-                            f"💰 <b>Total Realized:</b> +${dca_state['realized_profit_usdt']:.4f} "
-                            f"({dca_state['completed_cycles']} cycles)\n"
-                            f"💵 <b>Free USDT:</b> ${dca_state['usdt_balance']:.2f}\n"
-                            f"<i>Agle scan me naya Cycle #{dca_state['cycle_num']} shuru hoga.</i>"
-                        )
-
-                    # 2. Start Fresh Cycle (Base Order)
-                    elif m["count"] == 0 and dca_state["usdt_balance"] >= ORDER_USDT - 0.001:
-                        order = execute_paper_buy(price)
-                        nm = get_cycle_metrics()
-                        alert_msg = (
-                            f"🔵 <b>DCA BASE BUY — Cycle #{dca_state['cycle_num']}</b>\n\n"
-                            f"<b>Pair:</b> <code>{SYMBOL}</code> (MEXC Paper)\n"
-                            f"<b>Buy Price:</b> <code>${order['buy_price']:.4f}</code>\n"
-                            f"<b>Amount:</b> ${ORDER_USDT:.2f} ({order['sol_qty']:.5f} SOL)\n"
-                            f"<b>TP Target (+{TP_PCT}%):</b> <code>${nm['tp_price']:.4f}</code>\n"
-                            f"<b>Next Dip Buy (-{DIP_STEP_PCT}%):</b> <code>${nm['next_buy']:.4f}</code>\n"
-                            f"<b>Orders:</b> 1/{MAX_ORDERS}"
-                        )
-
-                    # 3. Safety Order on -1.5% Dip
-                    elif (
-                        0 < m["count"] < MAX_ORDERS
-                        and dca_state["usdt_balance"] >= ORDER_USDT - 0.001
-                        and price <= m["next_buy"]
-                    ):
-                        order = execute_paper_buy(price)
-                        nm = get_cycle_metrics()
-                        nb_str = (
-                            f"${nm['next_buy']:.4f}"
-                            if nm["count"] < MAX_ORDERS
-                            else "Max Reached"
-                        )
-                        alert_msg = (
-                            f"🟡 <b>DCA SAFETY BUY #{order['num'] - 1} — Cycle #{dca_state['cycle_num']}</b>\n\n"
-                            f"<b>Pair:</b> <code>{SYMBOL}</code> (MEXC Paper)\n"
-                            f"<b>Dip Buy Price:</b> <code>${order['buy_price']:.4f}</code> (${ORDER_USDT:.2f})\n"
-                            f"<b>Total Invested:</b> ${nm['invested']:.2f} ({nm['count']}/{MAX_ORDERS})\n"
-                            f"<b>New Avg Entry:</b> <code>${nm['avg_price']:.4f}</code>\n"
-                            f"<b>New All-Sell TP (+{TP_PCT}%):</b> <code>${nm['tp_price']:.4f}</code>\n"
-                            f"<b>Next Dip Buy:</b> <code>{nb_str}</code>"
-                        )
-
-                if alert_msg:
-                    await notify(application, alert_msg)
-
-            except Exception as e:
-                dca_state["last_error"] = str(e)[:90]
-                dca_state["status"] = "Reconnecting..."
-
-            await asyncio.sleep(POLL_INTERVAL_SEC)
-    finally:
-        try:
-            await ex.close()
-        except Exception:
-            pass
+def get_open_orders(symbol: str = SYMBOL) -> list:
+    data = mexc_signed_request("GET", "/api/v3/openOrders", {"symbol": symbol})
+    return data if isinstance(data, list) else []
 
 
-async def reset_paper_wallet():
-    async with state_lock:
-        dca_state["usdt_balance"] = INITIAL_USDT
-        dca_state["cycle_num"] = 1
-        dca_state["orders"] = []
-        dca_state["total_buys"] = 0
-        dca_state["completed_cycles"] = 0
-        dca_state["realized_profit_usdt"] = 0.0
-
-
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    global ACTIVE_CHAT_ID
-    chat_id = str(update.effective_chat.id)
-    if not ACTIVE_CHAT_ID:
-        ACTIVE_CHAT_ID = chat_id
-
-    await update.message.reply_text(
-        f"Vena MEXC DCA Bot (Paper Mode) Live! ✅\n\n"
-        f"Exchange: MEXC (0% Maker Fee)\n"
-        f"Pair: {SYMBOL}\n"
-        f"Virtual Wallet: ${INITIAL_USDT:.2f}\n"
-        f"Order Size: ${ORDER_USDT:.2f} x {MAX_ORDERS} Orders\n"
-        f"Dip Step: -{DIP_STEP_PCT}% | All-Sell TP: +{TP_PCT}% (on Avg Price)\n"
-        f"Tumhara CHAT_ID: {chat_id}\n\n"
-        f"Commands:\n"
-        f"/status - Live price, average entry, TP aur profit\n"
-        f"/orders - Current cycle ke saare buys\n"
-        f"/reset - Virtual $20 wallet reset karo\n"
-        f"/del - Pichli chats delete karo",
-        reply_markup=quick_menu_keyboard(),
-    )
-
-
-async def status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(
-        format_status_text(),
-        parse_mode="HTML",
-        reply_markup=quick_menu_keyboard(),
-    )
-
-
-async def orders_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(
-        format_orders_text(),
-        parse_mode="HTML",
-        reply_markup=quick_menu_keyboard(),
-    )
-
-
-async def reset_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await reset_paper_wallet()
-    await update.message.reply_text(
-        "🔄 Virtual wallet $20.00 par reset ho gaya! Agle 10 sec me fresh Cycle #1 start hoga.",
-        reply_markup=quick_menu_keyboard(),
-    )
-
-
-async def del_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    chat_id = update.effective_chat.id
-    msg_id = update.effective_message.message_id
-    await delete_recent_messages(context.bot, chat_id, msg_id, count=60)
-    done_msg = await context.bot.send_message(
-        chat_id=chat_id, text="🗑️ Last chats delete ho gayin!"
-    )
-    task = asyncio.create_task(
-        auto_delete_temp_msg(context.bot, chat_id, done_msg.message_id, 3)
-    )
-    background_tasks.add(task)
-    task.add_done_callback(background_tasks.discard)
-
-
-async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    await query.answer()
-
-    data = query.data or ""
-    if ":" not in data:
+def cancel_order(order_id: str, symbol: str = SYMBOL) -> None:
+    if not order_id:
         return
-    action, _ = data.split(":", 1)
-
-    if action == "status":
-        await context.bot.send_message(
-            chat_id=query.message.chat_id,
-            text=format_status_text(),
-            parse_mode="HTML",
-            reply_markup=quick_menu_keyboard(),
-        )
-    elif action == "orders":
-        await context.bot.send_message(
-            chat_id=query.message.chat_id,
-            text=format_orders_text(),
-            parse_mode="HTML",
-            reply_markup=quick_menu_keyboard(),
-        )
-    elif action == "reset":
-        await reset_paper_wallet()
-        await context.bot.send_message(
-            chat_id=query.message.chat_id,
-            text="🔄 Virtual wallet $20.00 par reset ho gaya!",
-            reply_markup=quick_menu_keyboard(),
-        )
-    elif action == "del":
-        chat_id = query.message.chat_id
-        msg_id = query.message.message_id
-        await delete_recent_messages(context.bot, chat_id, msg_id, count=60)
-        done_msg = await context.bot.send_message(
-            chat_id=chat_id, text="🗑️ Last chats delete ho gayin!"
-        )
-        task = asyncio.create_task(
-            auto_delete_temp_msg(context.bot, chat_id, done_msg.message_id, 3)
-        )
-        background_tasks.add(task)
-        task.add_done_callback(background_tasks.discard)
+    try:
+        mexc_signed_request("DELETE", "/api/v3/order", {"symbol": symbol, "orderId": order_id})
+    except Exception as e:
+        logger.warning("Cancel order %s warning: %s", order_id, e)
 
 
-async def post_init(application):
-    task = asyncio.create_task(run_dca_engine(application))
-    background_tasks.add(task)
-    task.add_done_callback(background_tasks.discard)
+def place_limit_order(side: str, price: float, quantity: float, symbol: str = SYMBOL) -> dict:
+    params = {
+        "symbol": symbol,
+        "side": side.upper(),  # BUY or SELL
+        "type": "LIMIT",
+        "timeInForce": "GTC",
+        "price": f"{price:.4f}".rstrip("0").rstrip("."),
+        "quantity": f"{quantity:.6f}".rstrip("0").rstrip("."),
+    }
+    return mexc_signed_request("POST", "/api/v3/order", params)
 
 
-def run_bot():
-    loop = asyncio.new_event_loop()
-    asyncio.set_event_loop(loop)
-    application = (
-        ApplicationBuilder()
-        .token(TOKEN)
-        .post_init(post_init)
-        .build()
+# ================= STRATEGY & RECOVERY LOGIC =================
+def compute_next_cycle_order_size(free_usdc: float) -> float:
+    scaled = free_usdc / BASELINE_ORDERS
+    return max(MIN_ORDER_USDC, round(scaled, 2))
+
+
+def recalculate_position(state: dict) -> None:
+    filled = [o for o in state["orders"] if o.get("status") == "FILLED"]
+    total_qty = sum(float(o["qty"]) for o in filled)
+    total_cost = sum(float(o["usdc_spent"]) for o in filled)
+    state["total_qty"] = round(total_qty, 8)
+    state["total_usdc_cost"] = round(total_cost, 6)
+    if total_qty > 0:
+        state["avg_entry_price"] = total_cost / total_qty
+        state["tp_price"] = round(state["avg_entry_price"] * (1.0 + TP_TARGET_PCT / 100.0), 4)
+    else:
+        state["avg_entry_price"] = 0.0
+        state["tp_price"] = 0.0
+
+
+def sync_tp_order(state: dict, lot_rules: dict) -> None:
+    """Places or updates the single All-Sell Take Profit limit order at +1.5% avg entry."""
+    if state["total_qty"] <= 0 or state["tp_price"] <= 0:
+        return
+
+    sell_qty = round_step(state["total_qty"], lot_rules["step_size"])
+    if sell_qty <= 0:
+        return
+
+    if state.get("tp_order_id"):
+        cancel_order(state["tp_order_id"])
+        state["tp_order_id"] = None
+
+    order_resp = place_limit_order("SELL", state["tp_price"], sell_qty)
+    state["tp_order_id"] = str(order_resp.get("orderId", ""))
+
+
+def start_new_cycle(state: dict, lot_rules: dict) -> bool:
+    balances = get_sol_usdc_balances()
+    free_usdc = balances["USDC"]["free"]
+    order_usdc = compute_next_cycle_order_size(free_usdc)
+
+    if free_usdc < order_usdc or order_usdc < MIN_ORDER_USDC:
+        logger.info("Insufficient free USDC (%.4f) for order size %.4f", free_usdc, order_usdc)
+        return False
+
+    price = get_ticker_price(SYMBOL)
+    qty = round_step(order_usdc / price, lot_rules["step_size"])
+    if qty <= 0:
+        return False
+
+    resp = place_limit_order("BUY", price, qty)
+    order_id = str(resp.get("orderId", ""))
+
+    state["cycle_active"] = True
+    state["locked_order_usdc"] = order_usdc
+    state["max_orders_this_cycle"] = BASELINE_ORDERS
+    state["orders"] = [
+        {
+            "order_id": order_id,
+            "price": price,
+            "qty": qty,
+            "usdc_spent": round(price * qty, 6),
+            "status": "FILLED",  # Limit at/below market or filled check in loop
+        }
+    ]
+    recalculate_position(state)
+    sync_tp_order(state, lot_rules)
+    save_state(state)
+
+    send_telegram(
+        f"🟢 *New DCA Cycle Started (`{SYMBOL}`)*\n"
+        f"• Locked Order Size: `${order_usdc:.2f} USDC`\n"
+        f"• Base Buy: `{qty}` SOL @ `${price:.4f}`\n"
+        f"• Avg Entry: `${state['avg_entry_price']:.4f}` | TP (+1.5%): `${state['tp_price']:.4f}`"
     )
-    application.add_handler(CommandHandler("start", start))
-    application.add_handler(CommandHandler("status", status_cmd))
-    application.add_handler(CommandHandler("orders", orders_cmd))
-    application.add_handler(CommandHandler("reset", reset_cmd))
-    application.add_handler(CommandHandler("del", del_cmd))
-    application.add_handler(CallbackQueryHandler(handle_button))
-    application.run_polling(stop_signals=None)
+    return True
 
+
+def check_mid_cycle_deposit_expansion(state: dict, free_usdc: float) -> None:
+    """Allows extra safety orders at locked base size up to MAX_ORDERS_MID_DEPOSIT if extra USDC arrives."""
+    current_count = len(state["orders"])
+    if current_count >= MAX_ORDERS_MID_DEPOSIT:
+        return
+    locked_size = float(state["locked_order_usdc"])
+    if free_usdc >= locked_size and state["max_orders_this_cycle"] < MAX_ORDERS_MID_DEPOSIT:
+        possible_extra = int(free_usdc // locked_size)
+        new_cap = min(MAX_ORDERS_MID_DEPOSIT, current_count + possible_extra)
+        if new_cap > state["max_orders_this_cycle"]:
+            state["max_orders_this_cycle"] = new_cap
+            send_telegram(
+                f"➕ *Mid-Cycle Deposit Detected*\n"
+                f"• Order size remains locked at `${locked_size:.2f} USDC`\n"
+                f"• Max safety orders for this cycle extended to `{new_cap}` (cap: `{MAX_ORDERS_MID_DEPOSIT}`)"
+            )
+
+
+def process_active_cycle(state: dict, lot_rules: dict) -> None:
+    balances = get_sol_usdc_balances()
+    free_usdc = balances["USDC"]["free"]
+    check_mid_cycle_deposit_expansion(state, free_usdc)
+
+    current_price = get_ticker_price(SYMBOL)
+    open_orders = {str(o.get("orderId")): o for o in get_open_orders(SYMBOL)}
+
+    # Check if All-Sell TP order filled
+    tp_id = state.get("tp_order_id")
+    if tp_id and tp_id not in open_orders:
+        completed_num = state["completed_cycles"] + 1
+        tp_price = state["tp_price"]
+        state["completed_cycles"] = completed_num
+        state["cycle_active"] = False
+        state["orders"] = []
+        state["avg_entry_price"] = 0.0
+        state["total_qty"] = 0.0
+        state["total_usdc_cost"] = 0.0
+        state["tp_order_id"] = None
+        state["tp_price"] = 0.0
+
+        was_stopping = state["mode"] == "STOP_AFTER_CYCLE"
+        state["mode"] = "IDLE" if was_stopping else "RUNNING"
+        save_state(state)
+
+        msg = (
+            f"✅ *Cycle #{completed_num} Completed (All-Sell TP @ `${tp_price:.4f}`)*\n"
+            f"• Status: `IDLE (Stopped After Cycle)`" if was_stopping else
+            f"✅ *Cycle #{completed_num} Completed (All-Sell TP @ `${tp_price:.4f}`)*\n"
+            f"• Next cycle will auto-scale from free USDC balance."
+        )
+        send_telegram(msg)
+        return
+
+    # Check if next -1.5% dip safety order should trigger
+    if len(state["orders"]) < state["max_orders_this_cycle"] and state["avg_entry_price"] > 0:
+        last_order = state["orders"][-1]
+        trigger_price = float(last_order["price"]) * (1.0 - DIP_TRIGGER_PCT / 100.0)
+        locked_size = float(state["locked_order_usdc"])
+
+        if current_price <= trigger_price and free_usdc >= locked_size:
+            qty = round_step(locked_size / current_price, lot_rules["step_size"])
+            if qty > 0:
+                resp = place_limit_order("BUY", current_price, qty)
+                order_id = str(resp.get("orderId", ""))
+                state["orders"].append(
+                    {
+                        "order_id": order_id,
+                        "price": current_price,
+                        "qty": qty,
+                        "usdc_spent": round(current_price * qty, 6),
+                        "status": "FILLED",
+                    }
+                )
+                recalculate_position(state)
+                sync_tp_order(state, lot_rules)
+                save_state(state)
+
+                send_telegram(
+                    f"📉 *Safety Order #{len(state['orders'])} Executed (`{SYMBOL}`)*\n"
+                    f"• Buy: `{qty}` SOL @ `${current_price:.4f}` (`${locked_size:.2f} USDC`)\n"
+                    f"• New Avg Entry: `${state['avg_entry_price']:.4f}` | New TP: `${state['tp_price']:.4f}`"
+                )
+
+
+def startup_exchange_sync(state: dict) -> None:
+    """Syncs state with MEXC on boot/restart to avoid duplicate or orphaned orders."""
+    try:
+        balances = get_sol_usdc_balances()
+        open_orders = get_open_orders(SYMBOL)
+        logger.info(
+            "Startup sync complete | Mode=%s | Free SOL=%.4f | Free USDC=%.4f | OpenOrders=%d",
+            state["mode"],
+            balances["SOL"]["free"],
+            balances["USDC"]["free"],
+            len(open_orders),
+        )
+        # If persistent state says cycle_active is True, verify TP order still exists
+        if state.get("cycle_active") and state.get("tp_order_id"):
+            open_ids = {str(o.get("orderId")) for o in open_orders}
+            if str(state["tp_order_id"]) not in open_ids:
+                logger.info("TP order %s no longer open on startup; reconciling cycle state.", state["tp_order_id"])
+                recalculate_position(state)
+                if state["total_qty"] <= 0:
+                    state["cycle_active"] = False
+                    state["tp_order_id"] = None
+                    if state["mode"] == "STOP_AFTER_CYCLE":
+                        state["mode"] = "IDLE"
+                    save_state(state)
+    except Exception as e:
+        logger.error("Startup MEXC sync failed: %s", e)
+
+
+# ================= TELEGRAM COMMAND HANDLER =================
+def format_wallet_message() -> str:
+    balances = get_sol_usdc_balances()
+    sol = balances["SOL"]
+    usdc = balances["USDC"]
+    return (
+        f"💼 *MEXC Wallet (`SOL` & `USDC` Only)*\n"
+        f"• *SOL:* `{sol['free']:.6f}` (Free) | `{sol['locked']:.6f}` (Locked)\n"
+        f"• *USDC:* `{usdc['free']:.4f}` (Free) | `{usdc['locked']:.4f}` (Locked)"
+    )
+
+
+def format_status_message(state: dict) -> str:
+    mode = state["mode"]
+    if mode == "IDLE" and not state["cycle_active"]:
+        mode_text = "⏸️ *IDLE* — Bot abhi trade nahi kar raha."
+    elif mode == "STOP_AFTER_CYCLE":
+        mode_text = "⏳ *STOP_AFTER_CYCLE* — Current cycle complete hone ke baad stop karega."
+    else:
+        mode_text = "▶️ *RUNNING* — Active DCA trading mode."
+
+    cycle_info = (
+        f"Active Cycle Orders: `{len(state['orders'])}/{state['max_orders_this_cycle']}` | "
+        f"Locked Size: `${state['locked_order_usdc']:.2f}` | "
+        f"Avg Entry: `${state['avg_entry_price']:.4f}` | "
+        f"TP: `${state['tp_price']:.4f}`"
+        if state["cycle_active"]
+        else "Active Cycle: `None`"
+    )
+    return f"📊 *Bot Status (`{SYMBOL}`)*\n• {mode_text}\n• {cycle_info}\n• Completed Cycles: `{state['completed_cycles']}`"
+
+
+def handle_telegram_message(text: str, chat_id: str, state: dict) -> None:
+    cmd = text.strip()
+    cmd_lower = cmd.lower()
+
+    if cmd_lower == "/start":
+        if state["mode"] == "STOP_AFTER_CYCLE":
+            state["mode"] = "RUNNING"
+            save_state(state)
+            send_telegram(
+                "🔄 *Pending Stop Cancelled* — Bot `RUNNING` mode me hi rahega aur cycle ke baad bhi continue karega.",
+                chat_id=chat_id,
+                with_keyboard=True,
+            )
+        elif state["mode"] == "IDLE":
+            state["mode"] = "RUNNING"
+            save_state(state)
+            send_telegram(
+                "▶️ *Trading Started (`RUNNING`)* — Bot ab active trading mode me hai.",
+                chat_id=chat_id,
+                with_keyboard=True,
+            )
+        else:
+            send_telegram(
+                "ℹ️ Bot pehle se `RUNNING` mode me hai.",
+                chat_id=chat_id,
+                with_keyboard=True,
+            )
+
+    elif cmd_lower == "/stop":
+        has_active_trade = bool(state["cycle_active"]) or len(get_open_orders(SYMBOL)) > 0
+        if not has_active_trade:
+            state["mode"] = "IDLE"
+            save_state(state)
+            send_telegram(
+                "🛑 *Bot Stopped Immediately (`IDLE`)* — Koi active trade/cycle nahi tha.",
+                chat_id=chat_id,
+                with_keyboard=True,
+            )
+        else:
+            state["mode"] = "STOP_AFTER_CYCLE"
+            save_state(state)
+            send_telegram(
+                "⏳ *Active Trade / Cycle Chal Rahi Hai* — Jab ye cycle complete hoga tab bot stop kar dunga.",
+                chat_id=chat_id,
+                with_keyboard=True,
+            )
+
+    elif cmd_lower == "/status":
+        send_telegram(format_status_message(state), chat_id=chat_id, with_keyboard=True)
+
+    elif cmd_lower in ("wallet", "/wallet"):
+        try:
+            send_telegram(format_wallet_message(), chat_id=chat_id, with_keyboard=True)
+        except Exception as e:
+            send_telegram(f"⚠️ Wallet fetch error: `{e}`", chat_id=chat_id, with_keyboard=True)
+
+
+def telegram_poll_loop(state: dict) -> None:
+    if not TELEGRAM_BOT_TOKEN:
+        return
+    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/getUpdates"
+    while True:
+        try:
+            with STATE_LOCK:
+                offset = int(state.get("last_update_id", 0)) + 1
+            resp = requests.get(url, params={"offset": offset, "timeout": 20}, timeout=30)
+            if not resp.ok:
+                time.sleep(3)
+                continue
+            updates = resp.json().get("result", [])
+            for upd in updates:
+                upd_id = int(upd.get("update_id", 0))
+                msg = upd.get("message") or {}
+                chat_id = str((msg.get("chat") or {}).get("id", ""))
+                text = msg.get("text")
+                with STATE_LOCK:
+                    state["last_update_id"] = max(state.get("last_update_id", 0), upd_id)
+                    if text and (not TELEGRAM_CHAT_ID or chat_id == TELEGRAM_CHAT_ID):
+                        handle_telegram_message(text, chat_id, state)
+                    save_state(state)
+        except Exception as e:
+            logger.error("Telegram poll error: %s", e)
+            time.sleep(5)
+
+
+# ================= MAIN TRADING LOOP =================
+def trading_loop(state: dict) -> None:
+    lot_rules = {"step_size": 0.001, "tick_size": 0.01}
+    try:
+        lot_rules = get_symbol_lot_rules(SYMBOL)
+    except Exception as e:
+        logger.warning("Could not load lot rules on startup: %s", e)
+
+    with STATE_LOCK:
+        startup_exchange_sync(state)
+        send_telegram(
+            "🟡 *Bot Booted in `IDLE` Mode* — Bot abhi trade nahi kar raha. Start karne ke liye `/start` bhejein.",
+            with_keyboard=True,
+        )
+
+    while True:
+        try:
+            with STATE_LOCK:
+                mode = state["mode"]
+                if state["cycle_active"]:
+                    process_active_cycle(state, lot_rules)
+                elif mode == "RUNNING":
+                    start_new_cycle(state, lot_rules)
+        except Exception as e:
+            logger.error("Trading loop error: %s", e)
+        time.sleep(POLL_INTERVAL_SEC)
+
+
+def start_background_threads(state: dict) -> None:
+    threading.Thread(target=telegram_poll_loop, args=(state,), daemon=True).start()
+    threading.Thread(target=trading_loop, args=(state,), daemon=True).start()
+
+
+BOT_STATE = load_state()
+start_background_threads(BOT_STATE)
 
 if __name__ == "__main__":
-    threading.Thread(target=run_bot, daemon=True).start()
     port = int(os.environ.get("PORT", 10000))
     app.run(host="0.0.0.0", port=port)
