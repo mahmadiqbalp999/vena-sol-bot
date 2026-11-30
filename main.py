@@ -20,22 +20,23 @@ SYMBOL = "SOL/USDT"
 
 INITIAL_USDT = 20.0
 ORDER_USDT = 2.0
-GRID_STEP_PCT = 1.5      # Har 1.5% dip par buy, aur +1.5% upar individual sell
-MAKER_FEE_RATE = 0.0     # MEXC Spot Maker (Limit) Fee = 0%
-MAX_LEVELS = 10          # 10 x $2 = $20
+DIP_STEP_PCT = 1.5       # Har -1.5% dip par agla $2 safety order
+TP_PCT = 1.5             # Average price se +1.5% upar ALL orders ek saath sell
+MAKER_FEE_RATE = 0.0     # MEXC Spot Maker Fee = 0%
+MAX_ORDERS = 10          # 10 x $2 = $20 max per cycle
 POLL_INTERVAL_SEC = 10
 
 background_tasks = set()
 state_lock = asyncio.Lock()
 
-grid_state = {
+dca_state = {
     "status": "Starting...",
     "last_price": 0.0,
     "usdt_balance": INITIAL_USDT,
-    "open_positions": [],  # list of dicts: id, buy_price, sol_qty, target_sell, cost_usdt
-    "next_level_id": 1,
+    "cycle_num": 1,
+    "orders": [],        # list of dicts: num, buy_price, sol_qty, cost_usdt, time
     "total_buys": 0,
-    "completed_sells": 0,
+    "completed_cycles": 0,
     "realized_profit_usdt": 0.0,
     "scans": 0,
     "last_error": "None",
@@ -46,7 +47,7 @@ app = Flask(__name__)
 
 @app.route("/")
 def home():
-    return "Vena MEXC Spot Grid Paper-Bot Live!"
+    return "Vena MEXC DCA Paper-Bot Live!"
 
 
 def quick_menu_keyboard():
@@ -54,7 +55,7 @@ def quick_menu_keyboard():
         [
             [
                 InlineKeyboardButton("📊 Status", callback_data="status:now"),
-                InlineKeyboardButton("🧱 Open Grid", callback_data="grid:now"),
+                InlineKeyboardButton("📋 Cycle Orders", callback_data="orders:now"),
             ],
             [
                 InlineKeyboardButton("🔄 Reset $20", callback_data="reset:now"),
@@ -89,82 +90,102 @@ async def auto_delete_temp_msg(bot, chat_id, message_id, delay=3):
         pass
 
 
-def calc_next_buy_price():
-    positions = grid_state["open_positions"]
-    if not positions:
-        return None
-    lowest_buy = min(p["buy_price"] for p in positions)
-    return lowest_buy * (1.0 - GRID_STEP_PCT / 100.0)
+def get_cycle_metrics():
+    orders = dca_state["orders"]
+    price = dca_state["last_price"]
+    if not orders:
+        return {
+            "count": 0,
+            "invested": 0.0,
+            "sol_qty": 0.0,
+            "avg_price": 0.0,
+            "tp_price": 0.0,
+            "next_buy": 0.0,
+            "unreal_pnl": 0.0,
+            "unreal_pct": 0.0,
+            "total_equity": dca_state["usdt_balance"],
+        }
 
+    invested = sum(o["cost_usdt"] for o in orders)
+    sol_qty = sum(o["sol_qty"] for o in orders)
+    avg_price = invested / sol_qty if sol_qty > 0 else 0.0
+    tp_price = avg_price * (1.0 + TP_PCT / 100.0)
+    last_buy_price = orders[-1]["buy_price"]
+    next_buy = last_buy_price * (1.0 - DIP_STEP_PCT / 100.0)
 
-def calc_next_sell_price():
-    positions = grid_state["open_positions"]
-    if not positions:
-        return None
-    return min(p["target_sell"] for p in positions)
+    sol_value = sol_qty * price if price > 0 else invested
+    unreal_pnl = sol_value - invested
+    unreal_pct = ((price - avg_price) / avg_price) * 100.0 if (avg_price > 0 and price > 0) else 0.0
+    total_equity = dca_state["usdt_balance"] + sol_value
 
-
-def calc_portfolio_metrics():
-    price = grid_state["last_price"]
-    positions = grid_state["open_positions"]
-    invested = sum(p["cost_usdt"] for p in positions)
-    sol_held = sum(p["sol_qty"] for p in positions)
-    sol_value = sol_held * price if price > 0 else invested
-    unrealized_pnl = sol_value - invested
-    total_equity = grid_state["usdt_balance"] + sol_value
-    return invested, sol_held, unrealized_pnl, total_equity
+    return {
+        "count": len(orders),
+        "invested": invested,
+        "sol_qty": sol_qty,
+        "avg_price": avg_price,
+        "tp_price": tp_price,
+        "next_buy": next_buy,
+        "unreal_pnl": unreal_pnl,
+        "unreal_pct": unreal_pct,
+        "total_equity": total_equity,
+    }
 
 
 def format_status_text():
-    invested, sol_held, unreal_pnl, total_equity = calc_portfolio_metrics()
-    next_buy = calc_next_buy_price()
-    next_sell = calc_next_sell_price()
+    m = get_cycle_metrics()
+    price = dca_state["last_price"]
 
-    next_buy_str = (
-        f"${next_buy:.4f}"
-        if (next_buy and len(grid_state["open_positions"]) < MAX_LEVELS and grid_state["usdt_balance"] >= ORDER_USDT - 0.001)
-        else "Max Levels Full"
-    )
-    next_sell_str = f"${next_sell:.4f}" if next_sell else "Waiting..."
+    if m["count"] == 0:
+        avg_str = "Waiting..."
+        tp_str = "Waiting..."
+        nb_str = "Next scan buy"
+    else:
+        avg_str = f"${m['avg_price']:.4f}"
+        tp_str = f"${m['tp_price']:.4f}"
+        can_more = m["count"] < MAX_ORDERS and dca_state["usdt_balance"] >= ORDER_USDT - 0.001
+        nb_str = f"${m['next_buy']:.4f}" if can_more else "Max Orders Full"
 
-    unreal_sign = "+" if unreal_pnl >= 0 else ""
-    total_net = total_equity - INITIAL_USDT
-    net_sign = "+" if total_net >= 0 else ""
+    u_sign = "+" if m["unreal_pnl"] >= 0 else ""
+    p_sign = "+" if m["unreal_pct"] >= 0 else ""
+    net_total = m["total_equity"] - INITIAL_USDT
+    n_sign = "+" if net_total >= 0 else ""
 
     return (
-        f"<b>🧱 MEXC Spot Grid Status (Paper Mode)</b>\n\n"
-        f"<b>Engine:</b> {grid_state['status']}\n"
-        f"<b>Pair:</b> <code>{SYMBOL}</code> | <b>Fee:</b> 0% (Maker)\n"
-        f"<b>Live Price:</b> <code>${grid_state['last_price']:.4f}</code>\n\n"
-        f"<b>Next Buy Trigger:</b> <code>{next_buy_str}</code>\n"
-        f"<b>Next Sell Target:</b> <code>{next_sell_str}</code>\n"
-        f"<b>Open Levels:</b> {len(grid_state['open_positions'])}/{MAX_LEVELS}\n\n"
-        f"<b>Free USDT:</b> ${grid_state['usdt_balance']:.2f}\n"
-        f"<b>In SOL:</b> {sol_held:.5f} SOL (${invested:.2f} cost)\n"
-        f"<b>Realized Profit:</b> <b>+${grid_state['realized_profit_usdt']:.4f}</b> ({grid_state['completed_sells']} sells)\n"
-        f"<b>Unrealized PnL:</b> {unreal_sign}${unreal_pnl:.4f}\n"
-        f"<b>Total Equity:</b> <b>${total_equity:.2f}</b> ({net_sign}${total_net:.4f})\n\n"
-        f"<b>Scans:</b> {grid_state['scans']} | <b>Error:</b> {grid_state['last_error']}"
+        f"<b>📈 MEXC SOL/USDT DCA Status (Paper Mode)</b>\n\n"
+        f"<b>Engine:</b> {dca_state['status']}\n"
+        f"<b>Cycle:</b> #{dca_state['cycle_num']} | <b>Fee:</b> 0% (Maker)\n"
+        f"<b>Live SOL Price:</b> <code>${price:.4f}</code>\n\n"
+        f"<b>Orders in Cycle:</b> {m['count']}/{MAX_ORDERS} (${m['invested']:.2f} invested)\n"
+        f"<b>Average Entry:</b> <code>{avg_str}</code>\n"
+        f"<b>All-Sell TP (+{TP_PCT}%):</b> <code>{tp_str}</code>\n"
+        f"<b>Next Dip Buy (-{DIP_STEP_PCT}%):</b> <code>{nb_str}</code>\n\n"
+        f"<b>Free USDT:</b> ${dca_state['usdt_balance']:.2f}\n"
+        f"<b>SOL Held:</b> {m['sol_qty']:.5f} SOL\n"
+        f"<b>Current Cycle PnL:</b> {u_sign}${m['unreal_pnl']:.4f} ({p_sign}{m['unreal_pct']:.2f}%)\n"
+        f"<b>Realized Profit:</b> <b>+${dca_state['realized_profit_usdt']:.4f}</b> "
+        f"({dca_state['completed_cycles']} cycles)\n"
+        f"<b>Total Equity:</b> <b>${m['total_equity']:.2f}</b> ({n_sign}${net_total:.4f})\n\n"
+        f"<b>Scans:</b> {dca_state['scans']} | <b>Error:</b> {dca_state['last_error']}"
     )
 
 
-def format_grid_text():
-    positions = grid_state["open_positions"]
-    price = grid_state["last_price"]
-    if not positions:
-        return "Abhi koi open grid level nahi hai."
+def format_orders_text():
+    orders = dca_state["orders"]
+    m = get_cycle_metrics()
+    if not orders:
+        return "Abhi koi active DCA order nahi hai."
 
     lines = [
-        f"<b>🧱 Open Grid Levels ({len(positions)}/{MAX_LEVELS})</b>\n"
-        f"<b>Live SOL:</b> <code>${price:.4f}</code>\n"
+        f"<b>📋 Cycle #{dca_state['cycle_num']} Orders ({len(orders)}/{MAX_ORDERS})</b>",
+        f"<b>Live:</b> <code>${dca_state['last_price']:.4f}</code> | "
+        f"<b>Avg:</b> <code>${m['avg_price']:.4f}</code> | "
+        f"<b>TP:</b> <code>${m['tp_price']:.4f}</code>\n",
     ]
-    sorted_pos = sorted(positions, key=lambda x: x["buy_price"], reverse=True)
-    for p in sorted_pos:
-        pnl_pct = ((price - p["buy_price"]) / p["buy_price"]) * 100.0 if price > 0 else 0.0
-        sign = "+" if pnl_pct >= 0 else ""
+    for o in orders:
+        tag = "Base" if o["num"] == 1 else f"SO#{o['num'] - 1}"
         lines.append(
-            f"• <b>L#{p['id']}</b> | Buy: <code>${p['buy_price']:.3f}</code> → "
-            f"TP: <code>${p['target_sell']:.3f}</code> ({sign}{pnl_pct:.2f}%)"
+            f"• <b>{tag}</b> | Buy: <code>${o['buy_price']:.4f}</code> | "
+            f"${o['cost_usdt']:.2f} ({o['sol_qty']:.5f} SOL)"
         )
     return "\n".join(lines)
 
@@ -180,36 +201,32 @@ async def notify(application, text):
             reply_markup=quick_menu_keyboard(),
         )
     except Exception as e:
-        grid_state["last_error"] = f"TG: {str(e)[:60]}"
+        dca_state["last_error"] = f"TG: {str(e)[:60]}"
 
 
-def execute_paper_buy(price, reason="Grid Dip"):
+def execute_paper_buy(price):
     cost = ORDER_USDT
-    fee = cost * MAKER_FEE_RATE
-    net_usdt = cost - fee
+    net_usdt = cost * (1.0 - MAKER_FEE_RATE)
     sol_qty = net_usdt / price
-    target_sell = price * (1.0 + GRID_STEP_PCT / 100.0)
+    order_num = len(dca_state["orders"]) + 1
 
-    level_id = grid_state["next_level_id"]
-    grid_state["next_level_id"] += 1
-    grid_state["usdt_balance"] = round(grid_state["usdt_balance"] - cost, 6)
-    grid_state["total_buys"] += 1
+    dca_state["usdt_balance"] = round(dca_state["usdt_balance"] - cost, 6)
+    dca_state["total_buys"] += 1
 
-    pos = {
-        "id": level_id,
+    order = {
+        "num": order_num,
         "buy_price": price,
         "sol_qty": sol_qty,
-        "target_sell": target_sell,
         "cost_usdt": cost,
         "time": time.time(),
     }
-    grid_state["open_positions"].append(pos)
-    return pos, reason
+    dca_state["orders"].append(order)
+    return order
 
 
-async def run_grid_engine(application):
+async def run_dca_engine(application):
     ex = ccxt.mexc({"enableRateLimit": True, "timeout": 12000})
-    grid_state["status"] = "Connecting to MEXC..."
+    dca_state["status"] = "Connecting to MEXC..."
 
     try:
         while True:
@@ -220,94 +237,90 @@ async def run_grid_engine(application):
                     await asyncio.sleep(POLL_INTERVAL_SEC)
                     continue
 
-                grid_state["status"] = "Running ✅ (MEXC Live)"
-                grid_state["last_price"] = price
-                grid_state["scans"] += 1
-                grid_state["last_error"] = "None"
+                dca_state["status"] = "Running ✅ (MEXC Live)"
+                dca_state["last_price"] = price
+                dca_state["scans"] += 1
+                dca_state["last_error"] = "None"
 
-                alerts_to_send = []
+                alert_msg = None
 
                 async with state_lock:
-                    # 1. Check Individual Grid Sells (+1.5% TP)
-                    remaining = []
-                    for pos in grid_state["open_positions"]:
-                        if price >= pos["target_sell"]:
-                            sell_price = price
-                            gross_usdt = pos["sol_qty"] * sell_price
-                            net_usdt = gross_usdt * (1.0 - MAKER_FEE_RATE)
-                            profit = net_usdt - pos["cost_usdt"]
+                    m = get_cycle_metrics()
 
-                            grid_state["usdt_balance"] = round(
-                                grid_state["usdt_balance"] + net_usdt, 6
-                            )
-                            grid_state["completed_sells"] += 1
-                            grid_state["realized_profit_usdt"] = round(
-                                grid_state["realized_profit_usdt"] + profit, 6
-                            )
+                    # 1. Check ALL-SELL Take Profit (+1.5% above Average Entry)
+                    if m["count"] > 0 and price >= m["tp_price"]:
+                        gross_usdt = m["sol_qty"] * price
+                        net_usdt = gross_usdt * (1.0 - MAKER_FEE_RATE)
+                        profit = net_usdt - m["invested"]
+                        pct_gain = (profit / m["invested"]) * 100.0 if m["invested"] > 0 else 0.0
 
-                            pct_gain = (profit / pos["cost_usdt"]) * 100.0
-                            alerts_to_send.append(
-                                f"🟢 <b>GRID SELL — L#{pos['id']} (+{pct_gain:.2f}%)</b>\n\n"
-                                f"<b>Pair:</b> <code>{SYMBOL}</code> (MEXC Paper)\n"
-                                f"<b>Buy:</b> <code>${pos['buy_price']:.4f}</code> → "
-                                f"<b>Sell:</b> <code>${sell_price:.4f}</code>\n"
-                                f"<b>Trade Profit:</b> <b>+${profit:.4f}</b> (0% Fee)\n"
-                                f"<b>Total Realized:</b> +${grid_state['realized_profit_usdt']:.4f} "
-                                f"({grid_state['completed_sells']} sells)\n"
-                                f"<b>Free USDT:</b> ${grid_state['usdt_balance']:.2f}"
-                            )
-                        else:
-                            remaining.append(pos)
+                        dca_state["usdt_balance"] = round(
+                            dca_state["usdt_balance"] + net_usdt, 6
+                        )
+                        dca_state["completed_cycles"] += 1
+                        dca_state["realized_profit_usdt"] = round(
+                            dca_state["realized_profit_usdt"] + profit, 6
+                        )
+                        finished_cycle = dca_state["cycle_num"]
+                        dca_state["cycle_num"] += 1
+                        dca_state["orders"] = []
 
-                    grid_state["open_positions"] = remaining
+                        alert_msg = (
+                            f"🟢 <b>DCA TP HIT — Cycle #{finished_cycle} CLOSED! (+{pct_gain:.2f}%)</b>\n\n"
+                            f"<b>Pair:</b> <code>{SYMBOL}</code> (MEXC Paper)\n"
+                            f"<b>Orders Closed:</b> {m['count']} (${m['invested']:.2f} total)\n"
+                            f"<b>Avg Buy:</b> <code>${m['avg_price']:.4f}</code> → "
+                            f"<b>Sell:</b> <code>${price:.4f}</code>\n"
+                            f"<b>Cycle Profit:</b> <b>+${profit:.4f}</b> (0% Fee)\n\n"
+                            f"💰 <b>Total Realized:</b> +${dca_state['realized_profit_usdt']:.4f} "
+                            f"({dca_state['completed_cycles']} cycles)\n"
+                            f"💵 <b>Free USDT:</b> ${dca_state['usdt_balance']:.2f}\n"
+                            f"<i>Agle scan me naya Cycle #{dca_state['cycle_num']} shuru hoga.</i>"
+                        )
 
-                    # 2. Check Buy Conditions
-                    open_cnt = len(grid_state["open_positions"])
-                    can_buy = (
-                        open_cnt < MAX_LEVELS
-                        and grid_state["usdt_balance"] >= ORDER_USDT - 0.001
-                    )
+                    # 2. Start Fresh Cycle (Base Order)
+                    elif m["count"] == 0 and dca_state["usdt_balance"] >= ORDER_USDT - 0.001:
+                        order = execute_paper_buy(price)
+                        nm = get_cycle_metrics()
+                        alert_msg = (
+                            f"🔵 <b>DCA BASE BUY — Cycle #{dca_state['cycle_num']}</b>\n\n"
+                            f"<b>Pair:</b> <code>{SYMBOL}</code> (MEXC Paper)\n"
+                            f"<b>Buy Price:</b> <code>${order['buy_price']:.4f}</code>\n"
+                            f"<b>Amount:</b> ${ORDER_USDT:.2f} ({order['sol_qty']:.5f} SOL)\n"
+                            f"<b>TP Target (+{TP_PCT}%):</b> <code>${nm['tp_price']:.4f}</code>\n"
+                            f"<b>Next Dip Buy (-{DIP_STEP_PCT}%):</b> <code>${nm['next_buy']:.4f}</code>\n"
+                            f"<b>Orders:</b> 1/{MAX_ORDERS}"
+                        )
 
-                    if can_buy:
-                        if open_cnt == 0:
-                            # First entry or trailing up after all levels sold
-                            pos, reason = execute_paper_buy(price, "Fresh Grid Start")
-                            alerts_to_send.append(
-                                f"🔵 <b>GRID BUY — L#{pos['id']} ({reason})</b>\n\n"
-                                f"<b>Pair:</b> <code>{SYMBOL}</code> (MEXC Paper)\n"
-                                f"<b>Buy Price:</b> <code>${pos['buy_price']:.4f}</code>\n"
-                                f"<b>Amount:</b> ${ORDER_USDT:.2f} ({pos['sol_qty']:.5f} SOL)\n"
-                                f"<b>Sell Target (+{GRID_STEP_PCT}%):</b> <code>${pos['target_sell']:.4f}</code>\n"
-                                f"<b>Next Dip Buy (-{GRID_STEP_PCT}%):</b> "
-                                f"<code>${calc_next_buy_price():.4f}</code>\n"
-                                f"<b>Open Levels:</b> {len(grid_state['open_positions'])}/{MAX_LEVELS}"
-                            )
-                        else:
-                            next_buy = calc_next_buy_price()
-                            if next_buy and price <= next_buy:
-                                pos, reason = execute_paper_buy(price, f"-{GRID_STEP_PCT}% Dip")
-                                nb = calc_next_buy_price()
-                                nb_str = (
-                                    f"${nb:.4f}"
-                                    if len(grid_state["open_positions"]) < MAX_LEVELS
-                                    else "Max Reached"
-                                )
-                                alerts_to_send.append(
-                                    f"🔵 <b>GRID BUY — L#{pos['id']} ({reason})</b>\n\n"
-                                    f"<b>Pair:</b> <code>{SYMBOL}</code> (MEXC Paper)\n"
-                                    f"<b>Buy Price:</b> <code>${pos['buy_price']:.4f}</code>\n"
-                                    f"<b>Amount:</b> ${ORDER_USDT:.2f} ({pos['sol_qty']:.5f} SOL)\n"
-                                    f"<b>Sell Target (+{GRID_STEP_PCT}%):</b> <code>${pos['target_sell']:.4f}</code>\n"
-                                    f"<b>Next Dip Buy:</b> <code>{nb_str}</code>\n"
-                                    f"<b>Open Levels:</b> {len(grid_state['open_positions'])}/{MAX_LEVELS}"
-                                )
+                    # 3. Safety Order on -1.5% Dip
+                    elif (
+                        0 < m["count"] < MAX_ORDERS
+                        and dca_state["usdt_balance"] >= ORDER_USDT - 0.001
+                        and price <= m["next_buy"]
+                    ):
+                        order = execute_paper_buy(price)
+                        nm = get_cycle_metrics()
+                        nb_str = (
+                            f"${nm['next_buy']:.4f}"
+                            if nm["count"] < MAX_ORDERS
+                            else "Max Reached"
+                        )
+                        alert_msg = (
+                            f"🟡 <b>DCA SAFETY BUY #{order['num'] - 1} — Cycle #{dca_state['cycle_num']}</b>\n\n"
+                            f"<b>Pair:</b> <code>{SYMBOL}</code> (MEXC Paper)\n"
+                            f"<b>Dip Buy Price:</b> <code>${order['buy_price']:.4f}</code> (${ORDER_USDT:.2f})\n"
+                            f"<b>Total Invested:</b> ${nm['invested']:.2f} ({nm['count']}/{MAX_ORDERS})\n"
+                            f"<b>New Avg Entry:</b> <code>${nm['avg_price']:.4f}</code>\n"
+                            f"<b>New All-Sell TP (+{TP_PCT}%):</b> <code>${nm['tp_price']:.4f}</code>\n"
+                            f"<b>Next Dip Buy:</b> <code>{nb_str}</code>"
+                        )
 
-                for msg in alerts_to_send:
-                    await notify(application, msg)
+                if alert_msg:
+                    await notify(application, alert_msg)
 
             except Exception as e:
-                grid_state["last_error"] = str(e)[:90]
-                grid_state["status"] = "Reconnecting..."
+                dca_state["last_error"] = str(e)[:90]
+                dca_state["status"] = "Reconnecting..."
 
             await asyncio.sleep(POLL_INTERVAL_SEC)
     finally:
@@ -319,12 +332,12 @@ async def run_grid_engine(application):
 
 async def reset_paper_wallet():
     async with state_lock:
-        grid_state["usdt_balance"] = INITIAL_USDT
-        grid_state["open_positions"] = []
-        grid_state["next_level_id"] = 1
-        grid_state["total_buys"] = 0
-        grid_state["completed_sells"] = 0
-        grid_state["realized_profit_usdt"] = 0.0
+        dca_state["usdt_balance"] = INITIAL_USDT
+        dca_state["cycle_num"] = 1
+        dca_state["orders"] = []
+        dca_state["total_buys"] = 0
+        dca_state["completed_cycles"] = 0
+        dca_state["realized_profit_usdt"] = 0.0
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -334,16 +347,16 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ACTIVE_CHAT_ID = chat_id
 
     await update.message.reply_text(
-        f"Vena MEXC Spot Grid Bot (Paper Mode) Live! ✅\n\n"
+        f"Vena MEXC DCA Bot (Paper Mode) Live! ✅\n\n"
         f"Exchange: MEXC (0% Maker Fee)\n"
         f"Pair: {SYMBOL}\n"
         f"Virtual Wallet: ${INITIAL_USDT:.2f}\n"
-        f"Order Size: ${ORDER_USDT:.2f} x {MAX_LEVELS} Levels\n"
-        f"Grid Step / Profit Target: {GRID_STEP_PCT}%\n"
+        f"Order Size: ${ORDER_USDT:.2f} x {MAX_ORDERS} Orders\n"
+        f"Dip Step: -{DIP_STEP_PCT}% | All-Sell TP: +{TP_PCT}% (on Avg Price)\n"
         f"Tumhara CHAT_ID: {chat_id}\n\n"
         f"Commands:\n"
-        f"/status - Live price, profit aur next triggers\n"
-        f"/grid - Saari open grid levels aur unke targets\n"
+        f"/status - Live price, average entry, TP aur profit\n"
+        f"/orders - Current cycle ke saare buys\n"
         f"/reset - Virtual $20 wallet reset karo\n"
         f"/del - Pichli chats delete karo",
         reply_markup=quick_menu_keyboard(),
@@ -358,9 +371,9 @@ async def status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
-async def grid_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def orders_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        format_grid_text(),
+        format_orders_text(),
         parse_mode="HTML",
         reply_markup=quick_menu_keyboard(),
     )
@@ -369,7 +382,7 @@ async def grid_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def reset_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await reset_paper_wallet()
     await update.message.reply_text(
-        "🔄 Virtual wallet $20.00 par reset ho gaya! Agle 10 sec me fresh Level 1 buy hoga.",
+        "🔄 Virtual wallet $20.00 par reset ho gaya! Agle 10 sec me fresh Cycle #1 start hoga.",
         reply_markup=quick_menu_keyboard(),
     )
 
@@ -404,10 +417,10 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             parse_mode="HTML",
             reply_markup=quick_menu_keyboard(),
         )
-    elif action == "grid":
+    elif action == "orders":
         await context.bot.send_message(
             chat_id=query.message.chat_id,
-            text=format_grid_text(),
+            text=format_orders_text(),
             parse_mode="HTML",
             reply_markup=quick_menu_keyboard(),
         )
@@ -433,7 +446,7 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def post_init(application):
-    task = asyncio.create_task(run_grid_engine(application))
+    task = asyncio.create_task(run_dca_engine(application))
     background_tasks.add(task)
     task.add_done_callback(background_tasks.discard)
 
@@ -449,7 +462,7 @@ def run_bot():
     )
     application.add_handler(CommandHandler("start", start))
     application.add_handler(CommandHandler("status", status_cmd))
-    application.add_handler(CommandHandler("grid", grid_cmd))
+    application.add_handler(CommandHandler("orders", orders_cmd))
     application.add_handler(CommandHandler("reset", reset_cmd))
     application.add_handler(CommandHandler("del", del_cmd))
     application.add_handler(CallbackQueryHandler(handle_button))
