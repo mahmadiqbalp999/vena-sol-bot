@@ -15,44 +15,29 @@ from telegram.ext import (
 TOKEN = os.getenv("BOT_TOKEN") or os.getenv("TELEGRAM_TOKEN") or ""
 ACTIVE_CHAT_ID = os.getenv("CHAT_ID", "").strip()
 
-EXCHANGE_IDS = ["binance", "bybit", "mexc", "kucoin", "gateio", "okx", "bitget"]
+EXCHANGE_ID = "mexc"
+SYMBOL = "SOL/USDT"
 
-SYMBOLS = [
-    "SOL/USDT",
-    "XRP/USDT",
-    "DOGE/USDT",
-    "SUI/USDT",
-    "NEAR/USDT",
-    "FET/USDT",
-    "PEPE/USDT",
-    "WIF/USDT",
-    "ARB/USDT",
-    "OP/USDT",
-    "AVAX/USDT",
-    "LINK/USDT",
-    "ADA/USDT",
-    "TON/USDT",
-    "TRX/USDT",
-]
-
-SIM_TRADE_USDT = 100.0
-MIN_NET_PROFIT_PCT = 0.30
-DEFAULT_TAKER_FEE = 0.001
-SCAN_INTERVAL_SEC = 12
-ALERT_COOLDOWN_SEC = 120
+INITIAL_USDT = 20.0
+ORDER_USDT = 2.0
+GRID_STEP_PCT = 1.5      # Har 1.5% dip par buy, aur +1.5% upar individual sell
+MAKER_FEE_RATE = 0.0     # MEXC Spot Maker (Limit) Fee = 0%
+MAX_LEVELS = 10          # 10 x $2 = $20
+POLL_INTERVAL_SEC = 10
 
 background_tasks = set()
-last_alert_time = {}
+state_lock = asyncio.Lock()
 
-bot_stats = {
+grid_state = {
     "status": "Starting...",
-    "active_exchanges": [],
-    "blocked_exchanges": [],
-    "scans_completed": 0,
-    "sim_trades": 0,
-    "total_virtual_profit_usdt": 0.0,
-    "best_net_pct": 0.0,
-    "last_opportunity": "None",
+    "last_price": 0.0,
+    "usdt_balance": INITIAL_USDT,
+    "open_positions": [],  # list of dicts: id, buy_price, sol_qty, target_sell, cost_usdt
+    "next_level_id": 1,
+    "total_buys": 0,
+    "completed_sells": 0,
+    "realized_profit_usdt": 0.0,
+    "scans": 0,
     "last_error": "None",
 }
 
@@ -61,16 +46,20 @@ app = Flask(__name__)
 
 @app.route("/")
 def home():
-    return "Vena Arbitrage Paper-Bot Live!"
+    return "Vena MEXC Spot Grid Paper-Bot Live!"
 
 
 def quick_menu_keyboard():
     return InlineKeyboardMarkup(
         [
             [
-                InlineKeyboardButton("📊 Paper Stats", callback_data="stats:now"),
+                InlineKeyboardButton("📊 Status", callback_data="status:now"),
+                InlineKeyboardButton("🧱 Open Grid", callback_data="grid:now"),
+            ],
+            [
+                InlineKeyboardButton("🔄 Reset $20", callback_data="reset:now"),
                 InlineKeyboardButton("🗑️ Clear Chat", callback_data="del:now"),
-            ]
+            ],
         ]
     )
 
@@ -100,137 +89,89 @@ async def auto_delete_temp_msg(bot, chat_id, message_id, delay=3):
         pass
 
 
-async def init_exchanges():
-    working = {}
-    blocked = []
-
-    for ex_id in EXCHANGE_IDS:
-        ex_class = getattr(ccxt, ex_id, None)
-        if not ex_class:
-            continue
-        ex = ex_class({"enableRateLimit": True, "timeout": 12000})
-        try:
-            await ex.load_markets()
-            working[ex_id] = ex
-        except Exception as e:
-            blocked.append(f"{ex_id} ({str(e)[:40]})")
-            try:
-                await ex.close()
-            except Exception:
-                pass
-
-    bot_stats["active_exchanges"] = list(working.keys())
-    bot_stats["blocked_exchanges"] = blocked
-    return working
-
-
-async def fetch_exchange_tickers(ex_id, ex):
-    valid_syms = [s for s in SYMBOLS if s in ex.markets]
-    if not valid_syms:
-        return ex_id, {}
-    try:
-        tickers = await ex.fetch_tickers(valid_syms)
-        return ex_id, tickers
-    except Exception:
-        return ex_id, {}
-
-
-def calc_effective_price(levels, target_usdt):
-    """Order book levels [[price, amount], ...] par target_usdt ki average fill price."""
-    if not levels:
+def calc_next_buy_price():
+    positions = grid_state["open_positions"]
+    if not positions:
         return None
-    remaining_usdt = target_usdt
-    total_qty = 0.0
-    total_cost = 0.0
+    lowest_buy = min(p["buy_price"] for p in positions)
+    return lowest_buy * (1.0 - GRID_STEP_PCT / 100.0)
 
-    for price, qty in levels:
-        if price <= 0 or qty <= 0:
-            continue
-        level_usdt = price * qty
-        if level_usdt >= remaining_usdt:
-            take_qty = remaining_usdt / price
-            total_qty += take_qty
-            total_cost += remaining_usdt
-            remaining_usdt = 0.0
-            break
-        else:
-            total_qty += qty
-            total_cost += level_usdt
-            remaining_usdt -= level_usdt
 
-    if remaining_usdt > 0.01 or total_qty <= 0:
+def calc_next_sell_price():
+    positions = grid_state["open_positions"]
+    if not positions:
         return None
-    return total_cost / total_qty
+    return min(p["target_sell"] for p in positions)
 
 
-def get_taker_fee(ex, symbol):
-    try:
-        market = ex.markets.get(symbol) or {}
-        fee = market.get("taker")
-        if fee is not None and 0 <= float(fee) <= 0.01:
-            return float(fee)
-    except Exception:
-        pass
-    return DEFAULT_TAKER_FEE
+def calc_portfolio_metrics():
+    price = grid_state["last_price"]
+    positions = grid_state["open_positions"]
+    invested = sum(p["cost_usdt"] for p in positions)
+    sol_held = sum(p["sol_qty"] for p in positions)
+    sol_value = sol_held * price if price > 0 else invested
+    unrealized_pnl = sol_value - invested
+    total_equity = grid_state["usdt_balance"] + sol_value
+    return invested, sol_held, unrealized_pnl, total_equity
 
 
-async def verify_and_simulate(application, exchanges, symbol, buy_ex_id, sell_ex_id):
-    buy_ex = exchanges[buy_ex_id]
-    sell_ex = exchanges[sell_ex_id]
+def format_status_text():
+    invested, sol_held, unreal_pnl, total_equity = calc_portfolio_metrics()
+    next_buy = calc_next_buy_price()
+    next_sell = calc_next_sell_price()
 
-    try:
-        buy_ob, sell_ob = await asyncio.gather(
-            buy_ex.fetch_order_book(symbol, limit=10),
-            sell_ex.fetch_order_book(symbol, limit=10),
-        )
-    except Exception:
-        return
+    next_buy_str = (
+        f"${next_buy:.4f}"
+        if (next_buy and len(grid_state["open_positions"]) < MAX_LEVELS and grid_state["usdt_balance"] >= ORDER_USDT - 0.001)
+        else "Max Levels Full"
+    )
+    next_sell_str = f"${next_sell:.4f}" if next_sell else "Waiting..."
 
-    avg_buy = calc_effective_price(buy_ob.get("asks") or [], SIM_TRADE_USDT)
-    avg_sell = calc_effective_price(sell_ob.get("bids") or [], SIM_TRADE_USDT)
-    if not avg_buy or not avg_sell or avg_buy <= 0:
-        return
+    unreal_sign = "+" if unreal_pnl >= 0 else ""
+    total_net = total_equity - INITIAL_USDT
+    net_sign = "+" if total_net >= 0 else ""
 
-    gross_pct = ((avg_sell - avg_buy) / avg_buy) * 100.0
-    buy_fee = get_taker_fee(buy_ex, symbol)
-    sell_fee = get_taker_fee(sell_ex, symbol)
-    total_fee_pct = (buy_fee + sell_fee) * 100.0
-    net_pct = gross_pct - total_fee_pct
-
-    if net_pct < MIN_NET_PROFIT_PCT:
-        return
-
-    pair_key = f"{symbol}:{buy_ex_id}:{sell_ex_id}"
-    now = time.time()
-    if now - last_alert_time.get(pair_key, 0) < ALERT_COOLDOWN_SEC:
-        return
-    last_alert_time[pair_key] = now
-
-    virtual_profit = SIM_TRADE_USDT * (net_pct / 100.0)
-    bot_stats["sim_trades"] += 1
-    bot_stats["total_virtual_profit_usdt"] += virtual_profit
-    if net_pct > bot_stats["best_net_pct"]:
-        bot_stats["best_net_pct"] = round(net_pct, 3)
-    bot_stats["last_opportunity"] = (
-        f"{symbol} ({buy_ex_id.upper()} -> {sell_ex_id.upper()} | +{net_pct:.2f}%)"
+    return (
+        f"<b>🧱 MEXC Spot Grid Status (Paper Mode)</b>\n\n"
+        f"<b>Engine:</b> {grid_state['status']}\n"
+        f"<b>Pair:</b> <code>{SYMBOL}</code> | <b>Fee:</b> 0% (Maker)\n"
+        f"<b>Live Price:</b> <code>${grid_state['last_price']:.4f}</code>\n\n"
+        f"<b>Next Buy Trigger:</b> <code>{next_buy_str}</code>\n"
+        f"<b>Next Sell Target:</b> <code>{next_sell_str}</code>\n"
+        f"<b>Open Levels:</b> {len(grid_state['open_positions'])}/{MAX_LEVELS}\n\n"
+        f"<b>Free USDT:</b> ${grid_state['usdt_balance']:.2f}\n"
+        f"<b>In SOL:</b> {sol_held:.5f} SOL (${invested:.2f} cost)\n"
+        f"<b>Realized Profit:</b> <b>+${grid_state['realized_profit_usdt']:.4f}</b> ({grid_state['completed_sells']} sells)\n"
+        f"<b>Unrealized PnL:</b> {unreal_sign}${unreal_pnl:.4f}\n"
+        f"<b>Total Equity:</b> <b>${total_equity:.2f}</b> ({net_sign}${total_net:.4f})\n\n"
+        f"<b>Scans:</b> {grid_state['scans']} | <b>Error:</b> {grid_state['last_error']}"
     )
 
+
+def format_grid_text():
+    positions = grid_state["open_positions"]
+    price = grid_state["last_price"]
+    if not positions:
+        return "Abhi koi open grid level nahi hai."
+
+    lines = [
+        f"<b>🧱 Open Grid Levels ({len(positions)}/{MAX_LEVELS})</b>\n"
+        f"<b>Live SOL:</b> <code>${price:.4f}</code>\n"
+    ]
+    sorted_pos = sorted(positions, key=lambda x: x["buy_price"], reverse=True)
+    for p in sorted_pos:
+        pnl_pct = ((price - p["buy_price"]) / p["buy_price"]) * 100.0 if price > 0 else 0.0
+        sign = "+" if pnl_pct >= 0 else ""
+        lines.append(
+            f"• <b>L#{p['id']}</b> | Buy: <code>${p['buy_price']:.3f}</code> → "
+            f"TP: <code>${p['target_sell']:.3f}</code> ({sign}{pnl_pct:.2f}%)"
+        )
+    return "\n".join(lines)
+
+
+async def notify(application, text):
     if not ACTIVE_CHAT_ID:
         return
-
-    text = (
-        f"⚡ <b>PAPER ARBITRAGE FOUND!</b>\n\n"
-        f"<b>Coin:</b> <code>{symbol}</code>\n"
-        f"<b>Buy on:</b> {buy_ex_id.upper()} @ <code>${avg_buy:.6f}</code>\n"
-        f"<b>Sell on:</b> {sell_ex_id.upper()} @ <code>${avg_sell:.6f}</code>\n\n"
-        f"<b>Gross Spread:</b> +{gross_pct:.2f}%\n"
-        f"<b>Est. Fees:</b> -{total_fee_pct:.2f}%\n"
-        f"<b>Net Profit:</b> <b>+{net_pct:.2f}%</b>\n\n"
-        f"💵 <b>Simulated Trade (${int(SIM_TRADE_USDT)}):</b> +${virtual_profit:.2f}\n"
-        f"📈 <b>Total Virtual PnL ({bot_stats['sim_trades']} trades):</b> "
-        f"+${bot_stats['total_virtual_profit_usdt']:.2f}"
-    )
-
     try:
         await application.bot.send_message(
             chat_id=ACTIVE_CHAT_ID,
@@ -239,78 +180,151 @@ async def verify_and_simulate(application, exchanges, symbol, buy_ex_id, sell_ex
             reply_markup=quick_menu_keyboard(),
         )
     except Exception as e:
-        bot_stats["last_error"] = f"TG send: {e}"
+        grid_state["last_error"] = f"TG: {str(e)[:60]}"
 
 
-async def scan_arbitrage(application):
-    bot_stats["status"] = "Connecting to exchanges..."
-    exchanges = await init_exchanges()
+def execute_paper_buy(price, reason="Grid Dip"):
+    cost = ORDER_USDT
+    fee = cost * MAKER_FEE_RATE
+    net_usdt = cost - fee
+    sol_qty = net_usdt / price
+    target_sell = price * (1.0 + GRID_STEP_PCT / 100.0)
 
-    if len(exchanges) < 2:
-        bot_stats["status"] = "Error: Less than 2 exchanges connected"
-        return
+    level_id = grid_state["next_level_id"]
+    grid_state["next_level_id"] += 1
+    grid_state["usdt_balance"] = round(grid_state["usdt_balance"] - cost, 6)
+    grid_state["total_buys"] += 1
 
-    bot_stats["status"] = f"Running ✅ ({len(exchanges)} Exchanges)"
+    pos = {
+        "id": level_id,
+        "buy_price": price,
+        "sol_qty": sol_qty,
+        "target_sell": target_sell,
+        "cost_usdt": cost,
+        "time": time.time(),
+    }
+    grid_state["open_positions"].append(pos)
+    return pos, reason
 
-    while True:
-        try:
-            tasks = [
-                fetch_exchange_tickers(ex_id, ex) for ex_id, ex in exchanges.items()
-            ]
-            results = await asyncio.gather(*tasks, return_exceptions=True)
 
-            prices_by_symbol = {s: [] for s in SYMBOLS}
-            for item in results:
-                if isinstance(item, Exception):
-                    continue
-                ex_id, tickers = item
-                for sym, t in tickers.items():
-                    if sym not in prices_by_symbol:
-                        continue
-                    ask = t.get("ask")
-                    bid = t.get("bid")
-                    if ask and bid and ask > 0 and bid > 0:
-                        prices_by_symbol[sym].append((ex_id, float(ask), float(bid)))
+async def run_grid_engine(application):
+    ex = ccxt.mexc({"enableRateLimit": True, "timeout": 12000})
+    grid_state["status"] = "Connecting to MEXC..."
 
-            verify_tasks = []
-            for sym, entries in prices_by_symbol.items():
-                if len(entries) < 2:
-                    continue
-                best_buy = min(entries, key=lambda x: x[1])
-                best_sell = max(entries, key=lambda x: x[2])
-
-                if best_buy[0] == best_sell[0]:
+    try:
+        while True:
+            try:
+                ticker = await ex.fetch_ticker(SYMBOL)
+                price = float(ticker.get("last") or ticker.get("bid") or 0.0)
+                if price <= 0:
+                    await asyncio.sleep(POLL_INTERVAL_SEC)
                     continue
 
-                raw_spread_pct = ((best_sell[2] - best_buy[1]) / best_buy[1]) * 100.0
-                if raw_spread_pct >= (MIN_NET_PROFIT_PCT + 0.15):
-                    verify_tasks.append(
-                        verify_and_simulate(
-                            application, exchanges, sym, best_buy[0], best_sell[0]
-                        )
+                grid_state["status"] = "Running ✅ (MEXC Live)"
+                grid_state["last_price"] = price
+                grid_state["scans"] += 1
+                grid_state["last_error"] = "None"
+
+                alerts_to_send = []
+
+                async with state_lock:
+                    # 1. Check Individual Grid Sells (+1.5% TP)
+                    remaining = []
+                    for pos in grid_state["open_positions"]:
+                        if price >= pos["target_sell"]:
+                            sell_price = price
+                            gross_usdt = pos["sol_qty"] * sell_price
+                            net_usdt = gross_usdt * (1.0 - MAKER_FEE_RATE)
+                            profit = net_usdt - pos["cost_usdt"]
+
+                            grid_state["usdt_balance"] = round(
+                                grid_state["usdt_balance"] + net_usdt, 6
+                            )
+                            grid_state["completed_sells"] += 1
+                            grid_state["realized_profit_usdt"] = round(
+                                grid_state["realized_profit_usdt"] + profit, 6
+                            )
+
+                            pct_gain = (profit / pos["cost_usdt"]) * 100.0
+                            alerts_to_send.append(
+                                f"🟢 <b>GRID SELL — L#{pos['id']} (+{pct_gain:.2f}%)</b>\n\n"
+                                f"<b>Pair:</b> <code>{SYMBOL}</code> (MEXC Paper)\n"
+                                f"<b>Buy:</b> <code>${pos['buy_price']:.4f}</code> → "
+                                f"<b>Sell:</b> <code>${sell_price:.4f}</code>\n"
+                                f"<b>Trade Profit:</b> <b>+${profit:.4f}</b> (0% Fee)\n"
+                                f"<b>Total Realized:</b> +${grid_state['realized_profit_usdt']:.4f} "
+                                f"({grid_state['completed_sells']} sells)\n"
+                                f"<b>Free USDT:</b> ${grid_state['usdt_balance']:.2f}"
+                            )
+                        else:
+                            remaining.append(pos)
+
+                    grid_state["open_positions"] = remaining
+
+                    # 2. Check Buy Conditions
+                    open_cnt = len(grid_state["open_positions"])
+                    can_buy = (
+                        open_cnt < MAX_LEVELS
+                        and grid_state["usdt_balance"] >= ORDER_USDT - 0.001
                     )
 
-            if verify_tasks:
-                await asyncio.gather(*verify_tasks, return_exceptions=True)
+                    if can_buy:
+                        if open_cnt == 0:
+                            # First entry or trailing up after all levels sold
+                            pos, reason = execute_paper_buy(price, "Fresh Grid Start")
+                            alerts_to_send.append(
+                                f"🔵 <b>GRID BUY — L#{pos['id']} ({reason})</b>\n\n"
+                                f"<b>Pair:</b> <code>{SYMBOL}</code> (MEXC Paper)\n"
+                                f"<b>Buy Price:</b> <code>${pos['buy_price']:.4f}</code>\n"
+                                f"<b>Amount:</b> ${ORDER_USDT:.2f} ({pos['sol_qty']:.5f} SOL)\n"
+                                f"<b>Sell Target (+{GRID_STEP_PCT}%):</b> <code>${pos['target_sell']:.4f}</code>\n"
+                                f"<b>Next Dip Buy (-{GRID_STEP_PCT}%):</b> "
+                                f"<code>${calc_next_buy_price():.4f}</code>\n"
+                                f"<b>Open Levels:</b> {len(grid_state['open_positions'])}/{MAX_LEVELS}"
+                            )
+                        else:
+                            next_buy = calc_next_buy_price()
+                            if next_buy and price <= next_buy:
+                                pos, reason = execute_paper_buy(price, f"-{GRID_STEP_PCT}% Dip")
+                                nb = calc_next_buy_price()
+                                nb_str = (
+                                    f"${nb:.4f}"
+                                    if len(grid_state["open_positions"]) < MAX_LEVELS
+                                    else "Max Reached"
+                                )
+                                alerts_to_send.append(
+                                    f"🔵 <b>GRID BUY — L#{pos['id']} ({reason})</b>\n\n"
+                                    f"<b>Pair:</b> <code>{SYMBOL}</code> (MEXC Paper)\n"
+                                    f"<b>Buy Price:</b> <code>${pos['buy_price']:.4f}</code>\n"
+                                    f"<b>Amount:</b> ${ORDER_USDT:.2f} ({pos['sol_qty']:.5f} SOL)\n"
+                                    f"<b>Sell Target (+{GRID_STEP_PCT}%):</b> <code>${pos['target_sell']:.4f}</code>\n"
+                                    f"<b>Next Dip Buy:</b> <code>{nb_str}</code>\n"
+                                    f"<b>Open Levels:</b> {len(grid_state['open_positions'])}/{MAX_LEVELS}"
+                                )
 
-            bot_stats["scans_completed"] += 1
-        except Exception as e:
-            bot_stats["last_error"] = str(e)[:120]
+                for msg in alerts_to_send:
+                    await notify(application, msg)
 
-        await asyncio.sleep(SCAN_INTERVAL_SEC)
+            except Exception as e:
+                grid_state["last_error"] = str(e)[:90]
+                grid_state["status"] = "Reconnecting..."
+
+            await asyncio.sleep(POLL_INTERVAL_SEC)
+    finally:
+        try:
+            await ex.close()
+        except Exception:
+            pass
 
 
-def format_stats_text():
-    return (
-        f"<b>📊 Paper-Trading Arbitrage Stats</b>\n\n"
-        f"<b>Mode:</b> Simulation Only (No Real Money)\n"
-        f"<b>Virtual Trade Size:</b> ${int(SIM_TRADE_USDT)}\n"
-        f"<b>Min Net Profit Filter:</b> +{MIN_NET_PROFIT_PCT}%\n\n"
-        f"<b>Simulated Trades:</b> {bot_stats['sim_trades']}\n"
-        f"<b>Total Virtual Profit:</b> +${bot_stats['total_virtual_profit_usdt']:.2f}\n"
-        f"<b>Best Net Spread:</b> +{bot_stats['best_net_pct']}%\n"
-        f"<b>Last Opportunity:</b> {bot_stats['last_opportunity']}"
-    )
+async def reset_paper_wallet():
+    async with state_lock:
+        grid_state["usdt_balance"] = INITIAL_USDT
+        grid_state["open_positions"] = []
+        grid_state["next_level_id"] = 1
+        grid_state["total_buys"] = 0
+        grid_state["completed_sells"] = 0
+        grid_state["realized_profit_usdt"] = 0.0
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -319,50 +333,43 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not ACTIVE_CHAT_ID:
         ACTIVE_CHAT_ID = chat_id
 
-    active_str = (
-        ", ".join(x.upper() for x in bot_stats["active_exchanges"]) or "Loading..."
-    )
     await update.message.reply_text(
-        f"Vena Arbitrage Bot (Paper Mode) Live! ✅\n\n"
-        f"Mode: Simulation Only (Zero Real Money)\n"
-        f"Active Exchanges: {active_str}\n"
-        f"Coins Tracked: {len(SYMBOLS)}\n"
-        f"Virtual Trade Size: ${int(SIM_TRADE_USDT)}\n"
-        f"Min Net Profit (After Fees): +{MIN_NET_PROFIT_PCT}%\n"
+        f"Vena MEXC Spot Grid Bot (Paper Mode) Live! ✅\n\n"
+        f"Exchange: MEXC (0% Maker Fee)\n"
+        f"Pair: {SYMBOL}\n"
+        f"Virtual Wallet: ${INITIAL_USDT:.2f}\n"
+        f"Order Size: ${ORDER_USDT:.2f} x {MAX_LEVELS} Levels\n"
+        f"Grid Step / Profit Target: {GRID_STEP_PCT}%\n"
         f"Tumhara CHAT_ID: {chat_id}\n\n"
         f"Commands:\n"
-        f"/stats - Virtual profit aur simulated trades\n"
-        f"/status - Live scanner aur exchange status\n"
+        f"/status - Live price, profit aur next triggers\n"
+        f"/grid - Saari open grid levels aur unke targets\n"
+        f"/reset - Virtual $20 wallet reset karo\n"
         f"/del - Pichli chats delete karo",
         reply_markup=quick_menu_keyboard(),
     )
 
 
-async def stats_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        format_stats_text(),
+        format_status_text(),
         parse_mode="HTML",
         reply_markup=quick_menu_keyboard(),
     )
 
 
-async def status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    active_str = ", ".join(x.upper() for x in bot_stats["active_exchanges"]) or "None"
-    blocked_str = (
-        ", ".join(bot_stats["blocked_exchanges"])
-        if bot_stats["blocked_exchanges"]
-        else "None"
-    )
+async def grid_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        f"<b>Vena Arbitrage Scanner Status</b>\n\n"
-        f"<b>Engine:</b> {bot_stats['status']}\n"
-        f"<b>Active Exchanges:</b> {active_str}\n"
-        f"<b>Skipped/Blocked:</b> {blocked_str}\n"
-        f"<b>Coins Scanned:</b> {len(SYMBOLS)}\n"
-        f"<b>Total Scans:</b> {bot_stats['scans_completed']}\n"
-        f"<b>Simulated Trades:</b> {bot_stats['sim_trades']}\n"
-        f"<b>Last Error:</b> {bot_stats['last_error']}",
+        format_grid_text(),
         parse_mode="HTML",
+        reply_markup=quick_menu_keyboard(),
+    )
+
+
+async def reset_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await reset_paper_wallet()
+    await update.message.reply_text(
+        "🔄 Virtual wallet $20.00 par reset ho gaya! Agle 10 sec me fresh Level 1 buy hoga.",
         reply_markup=quick_menu_keyboard(),
     )
 
@@ -390,16 +397,28 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     action, _ = data.split(":", 1)
 
-    if action == "stats":
+    if action == "status":
         await context.bot.send_message(
             chat_id=query.message.chat_id,
-            text=format_stats_text(),
+            text=format_status_text(),
             parse_mode="HTML",
             reply_markup=quick_menu_keyboard(),
         )
-        return
-
-    if action == "del":
+    elif action == "grid":
+        await context.bot.send_message(
+            chat_id=query.message.chat_id,
+            text=format_grid_text(),
+            parse_mode="HTML",
+            reply_markup=quick_menu_keyboard(),
+        )
+    elif action == "reset":
+        await reset_paper_wallet()
+        await context.bot.send_message(
+            chat_id=query.message.chat_id,
+            text="🔄 Virtual wallet $20.00 par reset ho gaya!",
+            reply_markup=quick_menu_keyboard(),
+        )
+    elif action == "del":
         chat_id = query.message.chat_id
         msg_id = query.message.message_id
         await delete_recent_messages(context.bot, chat_id, msg_id, count=60)
@@ -411,11 +430,10 @@ async def handle_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         background_tasks.add(task)
         task.add_done_callback(background_tasks.discard)
-        return
 
 
 async def post_init(application):
-    task = asyncio.create_task(scan_arbitrage(application))
+    task = asyncio.create_task(run_grid_engine(application))
     background_tasks.add(task)
     task.add_done_callback(background_tasks.discard)
 
@@ -430,8 +448,9 @@ def run_bot():
         .build()
     )
     application.add_handler(CommandHandler("start", start))
-    application.add_handler(CommandHandler("stats", stats_cmd))
     application.add_handler(CommandHandler("status", status_cmd))
+    application.add_handler(CommandHandler("grid", grid_cmd))
+    application.add_handler(CommandHandler("reset", reset_cmd))
     application.add_handler(CommandHandler("del", del_cmd))
     application.add_handler(CallbackQueryHandler(handle_button))
     application.run_polling(stop_signals=None)
