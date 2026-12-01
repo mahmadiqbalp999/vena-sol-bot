@@ -347,11 +347,13 @@ def start_new_cycle(state: dict, lot_rules: dict) -> bool:
     sync_tp_order(state, lot_rules)
     save_state(state)
 
+    next_buy = price * (1.0 - DIP_TRIGGER_PCT / 100.0)
     send_telegram(
         f"🟢 *New DCA Cycle Started (`{SYMBOL}`)*\n"
         f"• Locked Order Size: `${order_usdc:.2f} USDC` (No Cap, USDC-bound)\n"
         f"• Base Buy: `{qty}` SOL @ `${price:.4f}` (`${actual_usdc:.4f} USDC`)\n"
-        f"• Avg Entry: `${state['avg_entry_price']:.4f}` | TP (+1.5%): `${state['tp_price']:.4f}`"
+        f"• Avg Entry: `${state['avg_entry_price']:.4f}` | TP (+1.5%): `${state['tp_price']:.4f}`\n"
+        f"• Next Buy Trigger (-1.5%): `${next_buy:.4f}`"
     )
     return True
 
@@ -440,11 +442,13 @@ def process_active_cycle(state: dict, lot_rules: dict) -> None:
                 sync_tp_order(state, lot_rules)
                 save_state(state)
 
+                next_buy = current_price * (1.0 - DIP_TRIGGER_PCT / 100.0)
                 send_telegram(
                     f"📉 *Safety Order #{len(state['orders'])} Executed (`{SYMBOL}`)*\n"
                     f"• Buy: `{qty}` SOL @ `${current_price:.4f}` (`${actual_usdc:.4f} USDC`)\n"
                     f"• Remaining Free USDC: `${max(0.0, free_usdc - actual_usdc):.4f}`\n"
-                    f"• New Avg Entry: `${state['avg_entry_price']:.4f}` | New TP: `${state['tp_price']:.4f}`"
+                    f"• New Avg Entry: `${state['avg_entry_price']:.4f}` | New TP: `${state['tp_price']:.4f}`\n"
+                    f"• Next Buy Trigger (-1.5%): `${next_buy:.4f}`"
                 )
 
 
@@ -566,18 +570,30 @@ def format_status_message(state: dict) -> str:
     else:
         mode_text = "▶️ *RUNNING* — Active DCA trading mode."
 
+    try:
+        live_price = get_ticker_price(SYMBOL)
+        price_text = f"`${live_price:.4f}`"
+    except Exception:
+        price_text = "`Unavailable`"
+
     api_status = "Connected" if has_mexc_credentials() else "Missing API Keys"
-    cycle_info = (
-        f"Active Cycle Orders: `{len(state['orders'])}` (No Cap, USDC-bound) | "
-        f"Locked Size: `${state['locked_order_usdc']:.2f}` | "
-        f"Avg Entry: `${state['avg_entry_price']:.4f}` | "
-        f"TP: `${state['tp_price']:.4f}`"
-        if state["cycle_active"]
-        else "Active Cycle: `None`"
-    )
+
+    if state["cycle_active"] and state["orders"]:
+        last_buy_price = float(state["orders"][-1]["price"])
+        next_buy_price = last_buy_price * (1.0 - DIP_TRIGGER_PCT / 100.0)
+        cycle_info = (
+            f"Active Cycle Orders: `{len(state['orders'])}` (No Cap, USDC-bound)\n"
+            f"• Locked Size: `${state['locked_order_usdc']:.2f}` | Avg Entry: `${state['avg_entry_price']:.4f}`\n"
+            f"• Next Buy Trigger (-1.5%): `${next_buy_price:.4f}`\n"
+            f"• TP Target (+1.5%): `${state['tp_price']:.4f}`"
+        )
+    else:
+        cycle_info = "Active Cycle: `None`"
+
     return (
         f"📊 *Bot Status (`{SYMBOL}`)*\n"
         f"• {mode_text}\n"
+        f"• Live SOL Price: {price_text}\n"
         f"• MEXC API: `{api_status}`\n"
         f"• {cycle_info}\n"
         f"• Completed Cycles: `{state['completed_cycles']}`"
